@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import os
 import Testing
@@ -6,6 +7,7 @@ import Testing
 /// Isolated defaults, storage folder, and Keychain service for building `AppState` in tests.
 @MainActor
 struct AppStateTestEnvironment {
+    let pasteboard = NSPasteboard.withUniqueName()
     let suite: String
     let defaults: UserDefaults
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -23,13 +25,16 @@ struct AppStateTestEnvironment {
         persistenceDelay: Duration = .milliseconds(500),
         dependencies: AppState.Dependencies = .live
     ) -> AppState {
-        AppState(
+        var dependencies = dependencies
+        dependencies.pasteboard = pasteboard
+        return AppState(
             defaults: defaults, store: store ?? LocalStore(root: root),
             keychain: keychain, persistenceDelay: persistenceDelay, dependencies: dependencies
         )
     }
 
     func clean() {
+        pasteboard.releaseGlobally()
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
         try? keychain.remove("qwen.apiKey")
@@ -146,6 +151,10 @@ final class FakeAudioCapturing: AudioCapturing {
 actor FakeRealtime: RealtimeTranscribing {
     private let transcript: String
     private let commitError: QwenError?
+    private let commitGate: AsyncStream<Void>?
+    private(set) var configurations: [QwenConfiguration] = []
+    private(set) var languages: [RecognitionLanguage] = []
+    private(set) var memoryPrompts: [String] = []
     private var speechStoppedHandler: (@Sendable () -> Void)?
     private var deltaHandler: (@Sendable (String) -> Void)?
     private(set) var targetApps: [String?] = []
@@ -155,7 +164,8 @@ actor FakeRealtime: RealtimeTranscribing {
     private(set) var appendCount = 0
     private(set) var commitCount = 0
 
-    init(transcript: String = "", commitError: QwenError? = nil) {
+    init(transcript: String = "", commitError: QwenError? = nil, commitGate: AsyncStream<Void>? = nil) {
+        self.commitGate = commitGate
         self.transcript = transcript
         self.commitError = commitError
     }
@@ -177,6 +187,9 @@ actor FakeRealtime: RealtimeTranscribing {
         cursorContext: DictationCursorContext?,
         memoryPrompt: String
     ) async throws {
+        configurations.append(configuration)
+        languages.append(recognitionLanguage)
+        memoryPrompts.append(memoryPrompt)
         structures.append(structure)
         targetApps.append(targetApp)
         cursorContexts.append(cursorContext)
@@ -186,6 +199,7 @@ actor FakeRealtime: RealtimeTranscribing {
     }
 
     func reportSpeechStopped() { speechStoppedHandler?() }
+    func reportDelta(_ text: String) { deltaHandler?(text) }
 
     func append(_ pcm16: Data, session: UUID) async throws {
         appendCount += 1
@@ -196,6 +210,7 @@ actor FakeRealtime: RealtimeTranscribing {
         commitCount += 1
         if let commitError { throw commitError }
         deltaHandler?(transcript)
+        if let commitGate { for await _ in commitGate { break } }
         return transcript
     }
 
@@ -234,6 +249,11 @@ final class FakeReasoning: Reasoning {
         var structures: [Bool] = []
         var cursorContexts: [DictationCursorContext?] = []
         var formats: [(DictationNumberFormat, DictationCleanup, Bool, String)] = []
+        var configurations: [QwenConfiguration] = []
+        var languages: [RecognitionLanguage] = []
+        var memoryPrompts: [String] = []
+        var agentSessions: [[AgentSession]] = []
+        var agentTones: [Bool] = []
         var agentContexts: [[ContextItem]] = []
         var agentMemoryPrompts: [String] = []
     }
@@ -262,6 +282,11 @@ final class FakeReasoning: Reasoning {
     var structures: [Bool] { state.withLock { $0.structures } }
     var cursorContexts: [DictationCursorContext?] { state.withLock { $0.cursorContexts } }
     var formats: [(DictationNumberFormat, DictationCleanup, Bool, String)] { state.withLock { $0.formats } }
+    var configurations: [QwenConfiguration] { state.withLock { $0.configurations } }
+    var languages: [RecognitionLanguage] { state.withLock { $0.languages } }
+    var memoryPrompts: [String] { state.withLock { $0.memoryPrompts } }
+    var agentSessions: [[AgentSession]] { state.withLock { $0.agentSessions } }
+    var agentTones: [Bool] { state.withLock { $0.agentTones } }
     var agentContexts: [[ContextItem]] { state.withLock { $0.agentContexts } }
     var agentMemoryPrompts: [String] { state.withLock { $0.agentMemoryPrompts } }
 
@@ -280,6 +305,9 @@ final class FakeReasoning: Reasoning {
         memoryPrompt: String
     ) async throws -> String {
         let reply = state.withLock { current in
+            current.configurations.append(configuration)
+            current.languages.append(recognitionLanguage)
+            current.memoryPrompts.append(memoryPrompt)
             current.transcribeCount += 1
             current.structures.append(structure)
             current.targetApps.append(targetApp)
@@ -309,6 +337,9 @@ final class FakeReasoning: Reasoning {
         memoryPrompt: String
     ) async throws -> AgentResponse {
         state.withLock {
+            $0.configurations.append(configuration)
+            $0.agentSessions.append(sessions)
+            $0.agentTones.append(matchAppTone)
             $0.agentContexts.append(context)
             $0.agentMemoryPrompts.append(memoryPrompt)
         }
@@ -320,6 +351,7 @@ final class FakeReasoning: Reasoning {
         effort: DictationRefinement.Effort
     ) async throws -> String {
         let reply = state.withLock { current in
+            current.configurations.append(configuration)
             current.refineCount += 1
             current.refinementInstructions.append(instructions)
             current.refinementEfforts.append(effort)
@@ -398,8 +430,11 @@ final class FakeTextWriting: TextWriting {
         return screenText
     }
 
-    func replacementSnapshot(for write: VerifiedWrite) throws -> TextTargetSnapshot {
+    func replacementSnapshot(for write: VerifiedWrite, matching captured: TextTargetSnapshot?) throws -> TextTargetSnapshot {
         if let replacementError { throw replacementError }
+        if let captured, !captured.sameField(as: snapshot) || !captured.matchesField(
+            value: snapshot.valueBefore, range: snapshot.selectedRange, selection: snapshot.selectedText
+        ) { throw TextInteractionError.targetChanged }
         // Like the real one: the written text, selected in the field it was written to.
         return .fake(
             selectedText: write.text,
@@ -407,6 +442,38 @@ final class FakeTextWriting: TextWriting {
             selectedRange: CFRange(location: write.target.selectedRange?.location ?? 0, length: (write.text as NSString).length)
         )
     }
+}
+
+/// No sound cues and a saved key, so a workflow can start.
+@MainActor
+func makeState(_ environment: AppStateTestEnvironment, _ dependencies: AppState.Dependencies) throws -> AppState {
+    let state = environment.makeState(dependencies: dependencies)
+    state.settings.soundCuesEnabled = false
+    try state.settings.saveAPIKey("test")
+    return state
+}
+
+/// Polls on the main actor, so workflow tasks can run between checks, for up to about two seconds.
+@MainActor
+func eventually(_ condition: () -> Bool) async -> Bool {
+    for _ in 0..<200 {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
+}
+
+/// The pill shows only after the engine start finishes, which happens on a task of its own.
+@MainActor
+func startListening(_ state: AppState) async throws {
+    state.workflow.startDictation()
+    try #require(await eventually { state.workflow.dictationPhase == .listening })
+}
+
+@MainActor
+func startAgentListening(_ state: AppState) async throws {
+    state.workflow.startAgent()
+    try #require(await eventually { state.workflow.agentPhase == .listening })
 }
 
 /// What a live dictation eval needs: the fixture recordings `Scripts/eval-dictation.sh <suite>` wrote to

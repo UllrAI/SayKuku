@@ -4,6 +4,22 @@ import Foundation
 struct MixedLanguageSample: Decodable, Sendable {
     let spoken: String
     let expected: String
+    /// Each fact accepts any one of its phrasings. Keep this separate from the historical format score.
+    let facts: [[String]]?
+    let exclude: [String]?
+
+    func factFailures(in text: String) -> [String] {
+        let compact = text.filter { !$0.isWhitespace }
+        func contains(_ phrase: String) -> Bool {
+            let value = phrase.filter { !$0.isWhitespace }
+            let start = value.first?.isNumber == true ? "(?<![0-9.零〇一二两三四五六七八九十百千万亿])" : ""
+            let end = value.last?.isNumber == true ? #"(?![0-9]|\.[0-9])"# : ""
+            let pattern = start + NSRegularExpression.escapedPattern(for: value) + end
+            return compact.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let missing = (facts ?? []).filter { !$0.contains(where: contains) }.map { "missing " + $0.joined(separator: "/") }
+        return missing + (exclude ?? []).filter(contains).map { "unexpected " + $0 }
+    }
 
     /// Read from the repository next to this file, as `LocalizationTests` reads the string catalog.
     static let fixtureURL = URL(fileURLWithPath: #filePath)

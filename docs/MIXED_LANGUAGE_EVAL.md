@@ -6,10 +6,11 @@
 
 ## 评测集
 
-`Tests/SayKukuTests/Fixtures/mixed-language.json` 共 40 句，每句两个字段：
+`Tests/SayKukuTests/Fixtures/mixed-language.json` 共 40 句，包含以下字段。
 
 - `spoken`：说话内容的文字稿，用来合成语音。
-- `expected`：SayKuku 应该写出的文本。
+- `expected` 为参考成稿。
+- 可选的 `facts` 用于检查关键信息，每组至少命中一种可接受说法。`exclude` 列出已撤回或不能保留的内容。只对有标注的内容做短语检查，无法覆盖所有语义变化。短句配对评测将结果单独写入 `factFailures`，保留原有 `failures` 供历史对比。
 
 | 类别 | 句数 |
 | --- | --- |
@@ -24,7 +25,7 @@
 
 `expected` 按默认听写设置书写：自动识别语言、优先数字、轻度整理、没有目标 App（使用完整标点）、没有光标附近的文字、没有记忆条目或领域预设。
 
-普通 `swift test` 会检查评测集的格式：正好 40 句，只有这两个字段，`spoken` 不重复，首尾没有空白，并且每句 `expected` 本身能通过下面的规则检查。增删句子时要同步修改测试里的句数。
+普通 `swift test` 会检查评测集的格式：正好 40 句，只使用上述字段，`spoken` 不重复，首尾没有空白，并且每句 `expected` 本身能通过下面的规则检查。增删句子时要同步修改测试里的句数。
 
 ## 怎么跑
 

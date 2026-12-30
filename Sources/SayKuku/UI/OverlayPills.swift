@@ -35,7 +35,7 @@ extension VoiceWorkflow.DictationPhase {
         case .idle: nil
         case .starting: localized("Starting…")
         case .listening: localized("Listening…")
-        case .processing: localized("Transcribing…")
+        case .processing: workflow.isRefining ? localized("Refining…") : localized("Transcribing…")
         case .success: localized("Inserted")
         case .copyReady: CopyFallbackContent.status(workflow)
         }
@@ -335,7 +335,7 @@ private struct AgentContextPopover: View {
                                         label: localized("Remove \(item.title)"),
                                         size: .small
                                     ) {
-                                        appState.workflow.contextItems.removeAll { $0.id == item.id }
+                                        appState.workflow.removeContextItem(item)
                                     }
                                 }
                             }
@@ -365,8 +365,11 @@ struct DictationPill: View {
         case .copyReady:
             CopyFallbackContent.width(appState.workflow)
         case .processing:
-            // Padding 2×8, spinner 16, three 8 pt gaps and the 24 pt cancel button.
-            KukuPillLayout.width(for: transcriptLabel, minimum: 145, fixedContentWidth: 80, maximum: 340)
+            // Padding, spinner, cancel button and gaps, plus the optional draft action.
+            KukuPillLayout.width(
+                for: transcriptLabel + (appState.workflow.isRefining ? draftAction : ""),
+                minimum: 145, fixedContentWidth: appState.workflow.isRefining ? 88 : 80, maximum: 340
+            )
         case .success:
             KukuPillLayout.width(for: status, minimum: 78, fixedContentWidth: appState.workflow.canUndoLastWrite ? 100 : 42, maximum: 200)
         }
@@ -376,10 +379,14 @@ struct DictationPill: View {
         appState.workflow.dictationPhase.status(appState.workflow) ?? ""
     }
 
+    private var draftAction: String { localized("Use first draft") }
+
     /// Realtime deltas only arrive once the audio is committed, so live text can replace
     /// the status while transcribing but never while listening.
     private var transcriptLabel: String {
-        appState.workflow.liveTranscript.isEmpty ? status : appState.workflow.liveTranscript
+        let transcript = appState.workflow.liveTranscript
+        if appState.workflow.isRefining && !transcript.isEmpty { return "\(status) \(transcript)" }
+        return transcript.isEmpty ? status : transcript
     }
 
     var body: some View {
@@ -395,6 +402,12 @@ struct DictationPill: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
+                if appState.workflow.isRefining {
+                    Button(draftAction, action: appState.workflow.useFirstDraft)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(KukuColor.accentText)
+                        .fixedSize()
+                }
                 PillCancelButton(
                     label: localized("Cancel Voice Input"),
                     action: appState.workflow.cancelDictation
@@ -427,15 +440,22 @@ struct DictationPill: View {
 private struct CopyFallbackContent: View {
     @Environment(AppState.self) private var appState
     @State private var hovering = false
+    @State private var previewing = false
+
+    private var dismissibleResult: UUID? {
+        let workflow = appState.workflow
+        return workflow.hasCopiedPendingText && !hovering && !previewing ? workflow.copyResultID : nil
+    }
 
     static func width(_ workflow: VoiceWorkflow) -> CGFloat {
-        KukuPillLayout.width(for: status(workflow), minimum: 180, fixedContentWidth: 96)
+        KukuPillLayout.width(for: status(workflow), minimum: 180, fixedContentWidth: 126)
     }
 
     static func status(_ workflow: VoiceWorkflow) -> String {
-        workflow.hasCopiedPendingText
-            ? localized("Copied. Press ⌘V to paste.")
-            : localized("Click to copy")
+        if workflow.hasCopiedPendingText {
+            return workflow.copyNotice == nil ? localized("Copied. Press ⌘V to paste.") : localized("Copied")
+        }
+        return workflow.copyNotice ?? localized("Click to copy")
     }
 
     var body: some View {
@@ -453,21 +473,37 @@ private struct CopyFallbackContent: View {
             }
             .buttonStyle(.plain)
             .help(appState.workflow.pendingCopyText)
-            .accessibilityLabel(Self.status(appState.workflow))
+            .accessibilityLabel(localized("Copy"))
             .accessibilityValue(appState.workflow.pendingCopyText)
             Spacer(minLength: KukuSpacing.xs)
+            Button { previewing.toggle() } label: {
+                Image(systemName: "eye")
+                    .frame(width: KukuLayout.pillButton, height: KukuLayout.pillButton)
+            }
+            .buttonStyle(.plain)
+            .help(localized("Preview text"))
+            .accessibilityLabel(localized("Preview text"))
+            .popover(isPresented: $previewing, arrowEdge: .bottom) {
+                ScrollView {
+                    Text(appState.workflow.pendingCopyText)
+                        .font(.kuku(.body))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(KukuSpacing.md)
+                .frame(width: 380, height: 200)
+            }
             PillCancelButton(label: localized("Close"), action: appState.workflow.dismissCopyFallback)
         }
         .font(.kuku(.callout, weight: .semibold))
         .foregroundStyle(KukuColor.textPrimary)
         .frame(maxWidth: .infinity)
         .onHover { hovering = $0 }
-        .task(id: hovering) {
-            // Collapse after a quiet period; stay while hovered or when VoiceOver needs time to read it.
-            guard !hovering, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+        .task(id: dismissibleResult) {
+            guard let id = dismissibleResult, !NSWorkspace.shared.isVoiceOverEnabled else { return }
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
-            guard appState.workflow.dictationPhase == .copyReady || appState.workflow.agentPhase == .copyReady else { return }
-            appState.workflow.dismissCopyFallback()
+            guard dismissibleResult == id, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+            appState.workflow.dismissCopiedResult(id: id)
         }
     }
 }

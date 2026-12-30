@@ -208,9 +208,18 @@ private struct VoiceAgentSettings: View {
             KukuGroup(localized("Interaction")) {
                 KukuToggleRow(
                     title: localized("Continuous conversation"),
-                    caption: localized("Remembers recent conversations in the same app for 30 minutes. Quitting SayKuku clears them."),
+                    caption: localized("Shares up to three turns from the same app for 30 minutes, including selection excerpts. Turning this off clears them."),
                     isOn: $settings.continuousConversation
                 )
+                KukuDivider()
+                KukuRow(
+                    localized("Recent conversations"),
+                    caption: localized("Clear recent turns and the last text shared with Voice Agent. History stays on this Mac.")
+                ) {
+                    Button(localized("Clear conversations")) { appState.workflow.clearRecentConversation() }
+                        .buttonStyle(.kukuSecondary)
+                        .disabled(!appState.workflow.hasRecentConversation)
+                }
                 KukuDivider()
                 KukuToggleRow(
                     title: localized("Insert automatically"),
@@ -266,7 +275,7 @@ private struct PrivacySettings: View {
                 KukuDivider()
                 KukuToggleRow(title: localized("Window title"), caption: localized("Includes private windows"), isOn: $settings.windowTitleAllowed)
                 KukuDivider()
-                KukuToggleRow(title: localized("Clipboard"), caption: localized("Text on your clipboard, excluding passwords"), isOn: $settings.clipboardAllowed)
+                KukuToggleRow(title: localized("Clipboard"), caption: localized("Excludes items marked as private or temporary. Other copied text may include passwords."), isOn: $settings.clipboardAllowed)
                 KukuDivider()
                 KukuToggleRow(title: localized("Browser page"), caption: localized("URL of the current Safari or Chrome page"), isOn: $settings.browserPageAllowed)
                 KukuDivider()
@@ -403,7 +412,7 @@ struct QwenConnectionForm: View {
             credentialRow(
                 .workspaceID,
                 title: localized("Workspace ID"),
-                caption: localized("Optional. Lets Voice Input transcribe as you speak instead of after you stop."),
+                caption: localized("Optional. Required for realtime audio streaming and automatic stop. Without it, audio is sent after you stop."),
                 link: helpLink(localized("Find Your Workspace ID"), page: "obtain-the-app-id-and-workspace-id")
             ) {
                 TextField("llm-…", text: $draft.workspaceID)

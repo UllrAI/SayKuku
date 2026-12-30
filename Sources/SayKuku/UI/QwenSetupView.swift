@@ -55,7 +55,7 @@ struct QwenSetupView: View {
             }
             QwenSetupStep(number: 2, text: localized("On the API Key page, create a key, then paste it below."))
             QwenSetupStep(number: 3, text: localized(
-                "Optional: click your avatar in the top-right corner of the console and copy your Workspace ID (it starts with llm-). With it, Voice Input transcribes as you speak."
+                "For realtime audio, copy the Workspace ID (starts with llm-) from your console profile. Leave it blank to send audio after recording."
             ))
         }
         .padding(KukuLayout.rowPadding)

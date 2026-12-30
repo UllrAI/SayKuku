@@ -29,9 +29,8 @@ extension DictationCursorContext {
     /// widened to whole characters, so the text never starts or ends in half an emoji or surrogate pair.
     init?(snapshot: TextTargetSnapshot?) {
         guard let snapshot, !snapshot.isSensitive, !SensitiveApps.contains(bundleID: snapshot.bundleID),
-              let value = snapshot.valueBefore, let range = snapshot.selectedRange else { return nil }
+              let value = snapshot.valueBefore, let range = snapshot.fieldRange else { return nil }
         let text = value as NSString
-        guard range.location >= 0, range.length >= 0, range.location + range.length <= text.length else { return nil }
         let start = Self.aligned(range.location, in: text, roundingUp: false)
         let end = Self.aligned(range.location + range.length, in: text, roundingUp: true)
         let before = String(text.substring(to: start).suffix(Self.beforeLimit))

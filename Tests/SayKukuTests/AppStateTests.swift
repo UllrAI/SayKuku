@@ -232,7 +232,7 @@ struct AppStateTests {
 }
 
 /// The system argument domain is shared across UserDefaults instances in the test process.
-private final class LaunchOverrideDefaults: UserDefaults, @unchecked Sendable {
+private final class LaunchOverrideDefaults: UserDefaults {
     var overrides: [String: Any] = [:]
 
     override func volatileDomain(forName domainName: String) -> [String: Any] {

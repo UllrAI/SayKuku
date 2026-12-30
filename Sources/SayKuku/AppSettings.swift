@@ -37,7 +37,7 @@ final class AppSettings {
     }
     var matchAppTone = true { didSet { persistSetting(matchAppTone, forKey: Keys.matchAppTone) } }
     /// Sends the text around the cursor with dictation, so names and homophones match the document.
-    var cursorContextAllowed = true { didSet { persistSetting(cursorContextAllowed, forKey: Keys.cursorContext) } }
+    var cursorContextAllowed = true { didSet { savePermission(cursorContextAllowed, was: oldValue, key: Keys.cursorContext, scope: .cursor) } }
     /// Sends light-cleanup dictation to a Qwen text model once more; see `DictationRefinement`.
     var refineDictation = false { didSet { persistSetting(refineDictation, forKey: Keys.refineDictation) } }
     private(set) var dictationAppFormats: [DictationAppFormat] = [] {
@@ -53,7 +53,7 @@ final class AppSettings {
     var didCompleteOnboarding = false {
         didSet { persistSetting(didCompleteOnboarding, forKey: Keys.didCompleteOnboarding) }
     }
-    var continuousConversation = true { didSet { persistSetting(continuousConversation, forKey: Keys.continuousConversation) } }
+    var continuousConversation = true { didSet { savePermission(continuousConversation, was: oldValue, key: Keys.continuousConversation, scope: .agent) } }
     var automaticAgentWriteBack = true {
         didSet { persistSetting(automaticAgentWriteBack, forKey: Keys.automaticAgentWriteBack) }
     }
@@ -67,12 +67,12 @@ final class AppSettings {
     }
     var learnFromCorrections = true { didSet { persistSetting(learnFromCorrections, forKey: Keys.learnCorrections) } }
     var soundCuesEnabled = true { didSet { persistSetting(soundCuesEnabled, forKey: Keys.soundCues) } }
-    var selectedTextAllowed = true { didSet { persistSetting(selectedTextAllowed, forKey: Keys.selectedText) } }
-    var currentAppAllowed = true { didSet { persistSetting(currentAppAllowed, forKey: Keys.currentApp) } }
-    var windowTitleAllowed = true { didSet { persistSetting(windowTitleAllowed, forKey: Keys.windowTitle) } }
-    var clipboardAllowed = false { didSet { persistSetting(clipboardAllowed, forKey: Keys.clipboard) } }
-    var browserPageAllowed = false { didSet { persistSetting(browserPageAllowed, forKey: Keys.browserPage) } }
-    var screenTextAllowed = true { didSet { persistSetting(screenTextAllowed, forKey: Keys.screenText) } }
+    var selectedTextAllowed = true { didSet { savePermission(selectedTextAllowed, was: oldValue, key: Keys.selectedText, scope: .agent) } }
+    var currentAppAllowed = true { didSet { savePermission(currentAppAllowed, was: oldValue, key: Keys.currentApp, scope: .agent) } }
+    var windowTitleAllowed = true { didSet { savePermission(windowTitleAllowed, was: oldValue, key: Keys.windowTitle, scope: .agent) } }
+    var clipboardAllowed = false { didSet { savePermission(clipboardAllowed, was: oldValue, key: Keys.clipboard, scope: .agent) } }
+    var browserPageAllowed = false { didSet { savePermission(browserPageAllowed, was: oldValue, key: Keys.browserPage, scope: .agent) } }
+    var screenTextAllowed = true { didSet { savePermission(screenTextAllowed, was: oldValue, key: Keys.screenText, scope: .agent) } }
     var historyRetention: HistoryRetention = .days30 {
         didSet { persistSetting(historyRetention.rawValue, forKey: Keys.historyRetention); historyRetentionChangeHandler?() }
     }
@@ -103,10 +103,18 @@ final class AppSettings {
         }
     }
     var qwenRegion: QwenRegion = .beijing {
-        didSet { persistSetting(qwenRegion.rawValue, forKey: Keys.qwenRegion); qwenConnectionChangeHandler?() }
+        didSet {
+            persistSetting(qwenRegion.rawValue, forKey: Keys.qwenRegion)
+            if oldValue != qwenRegion { voicePrivacyChangeHandler?(.account) }
+            qwenConnectionChangeHandler?()
+        }
     }
     var qwenWorkspaceID = "" {
-        didSet { persistSetting(qwenWorkspaceID, forKey: Keys.qwenWorkspace); qwenConnectionChangeHandler?() }
+        didSet {
+            persistSetting(qwenWorkspaceID, forKey: Keys.qwenWorkspace)
+            if oldValue != qwenWorkspaceID { voicePrivacyChangeHandler?(.account) }
+            qwenConnectionChangeHandler?()
+        }
     }
     var realtimeModel = QwenModelCatalog.defaultRealtimeModel {
         didSet { persistSetting(realtimeModel, forKey: Keys.realtimeModel); qwenConnectionChangeHandler?() }
@@ -115,7 +123,9 @@ final class AppSettings {
         didSet { persistSetting(reasoningModel, forKey: Keys.reasoningModel); qwenConnectionChangeHandler?() }
     }
     /// The saved key; edits stay in a view draft until `commitQwenCredentials` runs.
-    private(set) var apiKey = ""
+    private(set) var apiKey = "" {
+        didSet { if apiKey != oldValue { voicePrivacyChangeHandler?(.account) } }
+    }
     private(set) var apiKeyLoadState: APIKeyLoadState = .missing
     // nil means the shortcut is turned off; Fn gestures keep working either way.
     var voiceInputShortcut: GlobalShortcut? = .defaultVoiceInput {
@@ -125,8 +135,16 @@ final class AppSettings {
         didSet { saveGlobalShortcut(voiceAgentShortcut, forKey: Keys.voiceAgentShortcut) }
     }
 
-    /// The API Key, region, Workspace ID or a model changed.
+    enum VoicePrivacyChange { case account, agent, cursor }
+
+    private func savePermission(_ allowed: Bool, was previous: Bool, key: String, scope: VoicePrivacyChange) {
+        persistSetting(allowed, forKey: key)
+        if previous && !allowed { voicePrivacyChangeHandler?(scope) }
+    }
+
     @ObservationIgnored var inputDeviceChangeHandler: (@MainActor () -> Void)?
+    @ObservationIgnored var voicePrivacyChangeHandler: (@MainActor (VoicePrivacyChange) -> Void)?
+    /// The API Key, region, Workspace ID or a model changed.
     @ObservationIgnored var qwenConnectionChangeHandler: (@MainActor () -> Void)?
     @ObservationIgnored var historyRetentionChangeHandler: (@MainActor () -> Void)?
     @ObservationIgnored var globalShortcutChangeHandler: (@MainActor () -> Void)?

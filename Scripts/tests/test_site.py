@@ -41,6 +41,30 @@ class SiteTests(unittest.TestCase):
             with self.subTest(route=route):
                 self.assertTrue((SITE / route.lstrip("/") / "index.html").is_file())
 
+    def test_setup_and_privacy_describe_the_same_voice_defaults(self):
+        for route in ("guide", "privacy"):
+            page = (SITE / route / "index.html").read_text()
+            with self.subTest(route=route):
+                self.assertIn("业务空间 ID", page)
+                self.assertIn("默认「优先速度」", page)
+                self.assertIn("「优先质量」", page)
+                self.assertNotIn("默认二次整理", page)
+                self.assertNotIn("超过 2 秒", page)
+        privacy = (SITE / "privacy/index.html").read_text()
+        self.assertIn("Sparkle", privacy)
+        self.assertIn("设置 → 关于", privacy)
+
+    def test_site_does_not_promise_unreleased_voice_protections(self):
+        feed = json.loads((SITE / "ver.json").read_text())
+        if feed["version"] == "1.0.12":
+            privacy = (SITE / "privacy/index.html").read_text()
+            guide = (SITE / "guide/index.html").read_text()
+            self.assertIn("处理结束后再更改", privacy)
+            self.assertIn("可见区域以外", privacy)
+            self.assertNotIn("API Key 会取消进行中的语音请求", privacy)
+            self.assertNotIn("选区未完整发送时会先询问", guide)
+            self.assertNotIn("未复制的结果会保留到", guide)
+
     def test_internal_links_and_assets_exist(self):
         missing = []
         for page in SITE.rglob("*.html"):

@@ -331,6 +331,7 @@ enum HistoryMode: String, Codable {
 enum HistoryStatus: String, Codable {
     case processing
     case awaitingConfirmation
+    case unverified
     case completed
     case failed
     case cancelled
@@ -346,7 +347,16 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
     var output: String
     var audioFilename: String?
     var isStarred: Bool
-    var status: HistoryStatus
+    // Older stores drop entries with unknown status values. Keep the delivery detail separate.
+    private var storedStatus: HistoryStatus = .completed
+    private var insertionUnverified: Bool?
+    var status: HistoryStatus {
+        get { insertionUnverified == true ? .unverified : storedStatus }
+        set {
+            storedStatus = newValue == .unverified ? .completed : newValue
+            insertionUnverified = newValue == .unverified ? true : nil
+        }
+    }
     var errorMessage: String?
     /// Where the time went after the recording stopped; nil before it finishes and for older entries.
     var timing: WorkflowTiming?
@@ -379,7 +389,9 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, mode, app, createdAt, durationSeconds, input, output, audioFilename, isStarred, status, errorMessage, timing
+        case id, mode, app, createdAt, durationSeconds, input, output, audioFilename, isStarred, errorMessage, timing
+        case storedStatus = "status"
+        case insertionUnverified
     }
 
     init(from decoder: Decoder) throws {
@@ -393,7 +405,9 @@ struct HistoryEntry: Identifiable, Codable, Equatable {
         output = try container.decode(String.self, forKey: .output)
         audioFilename = try container.decodeIfPresent(String.self, forKey: .audioFilename)
         isStarred = try container.decode(Bool.self, forKey: .isStarred)
-        status = try container.decodeIfPresent(HistoryStatus.self, forKey: .status) ?? .completed
+        let status = try container.decodeIfPresent(HistoryStatus.self, forKey: .storedStatus) ?? .completed
+        let unverified = try container.decodeIfPresent(Bool.self, forKey: .insertionUnverified)
+        self.status = status == .completed && unverified == true ? .unverified : status
         errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
         // Diagnostics only: a timing this build can't read must not cost the entry or the store.
         timing = try? container.decodeIfPresent(WorkflowTiming.self, forKey: .timing)
@@ -674,6 +688,27 @@ struct AgentResponse: Codable, Equatable {
 
     /// An empty writeText to the previous output deletes that output.
     var deletesPrevious: Bool { action == .writeText && target == .previous && output?.isEmpty == true }
+
+    /// Ignore empty placeholders, but never guess which of two populated fields the user meant.
+    var actionPayload: String? {
+        func nonempty(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return nil }
+            return trimmed
+        }
+        let fields = [output, url, query, shortcutName].compactMap(nonempty)
+        if deletesPrevious { return fields.isEmpty ? "" : nil }
+        guard fields.count == 1 else { return nil }
+        // Process arguments cannot represent embedded NULs. Directional controls can disguise a destination.
+        if action != .writeText && action != .answer,
+           fields[0].unicodeScalars.contains(where: { $0.value == 0 || $0.properties.isBidiControl }) { return nil }
+        switch action {
+        case .writeText, .answer: return nonempty(output) == nil ? nil : output
+        case .openURL: return nonempty(url)
+        case .webSearch: return nonempty(query)
+        case .runShortcut: return nonempty(shortcutName)
+        }
+    }
 }
 
 extension AgentResponse {

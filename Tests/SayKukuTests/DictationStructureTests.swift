@@ -23,6 +23,11 @@ struct DictationStructureTests {
         for partial in [#"{"draft":"private""#, #"{"draft":"private","paragraphs":["1. partially"#] {
             #expect(DictationStructure.preview(partial).isEmpty)
         }
+        let first = #"{"draft":"private","edited":"also private","paragraphs":["Hello, \"world\".""#
+        for tail in ["", ",", "]", "]}"] {
+            #expect(DictationStructure.preview(first + tail) == #"Hello, "world"."#)
+        }
+        #expect(DictationStructure.preview(first + #","unfinished"#).isEmpty)
         #expect(throws: QwenError.invalidResponse) { try DictationStructure.decode(#"{"paragraphs":["text"]}"#) }
         let missing = try DictationStructure.decode(#"{"draft":"保留原文。"}"#)
         #expect(missing == .init(text: "保留原文。", fallback: .invalidStructure))

@@ -167,12 +167,3 @@ struct AppTerminationTests {
         #expect(!state.workflow.hasActiveWork && !state.workflow.hasUnclaimedResult)
     }
 }
-
-@MainActor
-private func eventually(_ condition: () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + .seconds(2)
-    while !condition(), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return condition()
-}

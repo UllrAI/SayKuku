@@ -1,6 +1,160 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Use first draft" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "采用首稿"
+          }
+        }
+      }
+    },
+    "Settings changed. Start again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置已更改，请重新录音。"
+          }
+        }
+      }
+    },
+    "Tried to insert. Check the text." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已尝试插入，请核对原文。"
+          }
+        }
+      }
+    },
+    "Tried to delete. Check the text." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已尝试删除，请核对原文。"
+          }
+        }
+      }
+    },
+    "Clipboard changed. Copy manually." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "剪贴板已更改，请手动复制。"
+          }
+        }
+      }
+    },
+    "Finish or close the current result first." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先处理或关闭当前结果。"
+          }
+        }
+      }
+    },
+    "Replace selection?" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "替换选中的文字？"
+          }
+        }
+      }
+    },
+    "Replacing will overwrite the entire selection." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "替换会覆盖全部选中文字。"
+          }
+        }
+      }
+    },
+    "Replace" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "替换"
+          }
+        }
+      }
+    },
+    "Refining…" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在整理…"
+          }
+        }
+      }
+    },
+    "Preview text" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预览文字"
+          }
+        }
+      }
+    },
+    "Recent conversations" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近对话"
+          }
+        }
+      }
+    },
+    "Clear recent turns and the last text shared with Voice Agent. History stays on this Mac." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空最近对话，并停止向语音 Agent 附带上次写入的文字。不会删除本机历史记录。"
+          }
+        }
+      }
+    },
+    "Clear conversations" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清空对话"
+          }
+        }
+      }
+    },
     "Using %@ instead" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -4560,24 +4714,24 @@
         }
       }
     },
-    "Optional. Lets Voice Input transcribe as you speak instead of after you stop." : {
+    "Optional. Required for realtime audio streaming and automatic stop. Without it, audio is sent after you stop." : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可选，填写后语音输入会边说边识别，不用等你说完"
+            "value" : "可选。填写后可实时发送音频，并支持停顿后自动结束。留空时，录音结束后再发送音频。"
           }
         }
       }
     },
-    "Optional: click your avatar in the top-right corner of the console and copy your Workspace ID (it starts with llm-). With it, Voice Input transcribes as you speak." : {
+    "For realtime audio, copy the Workspace ID (starts with llm-) from your console profile. Leave it blank to send audio after recording." : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "可选：点击控制台右上角的头像，复制业务空间 ID（以 llm- 开头）填到下方，语音输入就能边说边识别。"
+            "value" : "如需实时发送音频，请从控制台头像菜单复制业务空间 ID（以 llm- 开头）。留空时，录音结束后再发送音频。"
           }
         }
       }
@@ -5254,13 +5408,13 @@
         }
       }
     },
-    "Remembers recent conversations in the same app for 30 minutes. Quitting SayKuku clears them." : {
+    "Shares up to three turns from the same app for 30 minutes, including selection excerpts. Turning this off clears them." : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "记住同一个 App 中最近的对话，保留 30 分钟，退出 SayKuku 时清除"
+            "value" : "同一 App 内可附带最近 30 分钟的 3 轮对话，可能包含选中文字片段。关闭后清空。"
           }
         }
       }
@@ -6533,13 +6687,13 @@
         }
       }
     },
-    "Text on your clipboard, excluding passwords" : {
+    "Excludes items marked as private or temporary. Other copied text may include passwords." : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "剪贴板中的文字，密码类内容除外"
+            "value" : "排除标为私密或临时的内容。其他已复制的文字仍可能包含密码。"
           }
         }
       }

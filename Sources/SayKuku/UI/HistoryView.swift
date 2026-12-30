@@ -539,8 +539,15 @@ private struct HistoryRow: View {
                     .foregroundStyle(KukuColor.textSecondary)
                 retryButton
             }
-        case .completed:
+        case .completed, .unverified:
             VStack(alignment: .leading, spacing: KukuSpacing.iconText) {
+                if entry.status == .unverified {
+                    Label(
+                        entry.output.isEmpty ? localized("Tried to delete. Check the text.") : localized("Tried to insert. Check the text."),
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .foregroundStyle(KukuColor.textSecondary)
+                }
                 Text(entry.output)
                     .foregroundStyle(KukuColor.textPrimary)
                     .lineSpacing(KukuTypography.paragraphSpacing)
@@ -656,7 +663,7 @@ private struct HistoryRow: View {
 }
 
 private extension HistoryEntry {
-    var hasCopyableOutput: Bool { status == .completed && !output.isEmpty }
+    var hasCopyableOutput: Bool { (status == .completed || status == .unverified) && !output.isEmpty }
 }
 
 private extension WorkflowTiming.Stage {

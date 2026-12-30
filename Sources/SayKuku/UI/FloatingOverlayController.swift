@@ -287,6 +287,10 @@ private struct AgentAnswerCard: View {
             (localized("Run this shortcut?"), "square.stack.3d.up",
              localized("Make sure this is the shortcut you meant"),
              localized("Run"))
+        case nil where appState.workflow.answerReplacesSelection:
+            (localized("Replace selection?"), "text.cursor",
+             localized("Replacing will overwrite the entire selection."),
+             localized("Replace"))
         default:
             (localized("Answer"), "sparkles",
              localized("Copy it, or insert it where you were typing"),
@@ -295,7 +299,7 @@ private struct AgentAnswerCard: View {
     }
 
     private var searchEngineTitle: String {
-        appState.settings.searchEngine.title
+        (appState.workflow.pendingSearchEngine ?? appState.settings.searchEngine).title
     }
 
     var body: some View {
@@ -311,6 +315,7 @@ private struct AgentAnswerCard: View {
                 .font(.kuku(.headline))
                 Spacer()
                 KukuIconButton(symbol: "xmark", label: localized("Close"), action: appState.workflow.dismissAnswer)
+                    .disabled(appState.workflow.isWriting)
             }
             ScrollView {
                 Text(appState.workflow.pendingAnswerText)
@@ -329,6 +334,7 @@ private struct AgentAnswerCard: View {
                 Spacer()
                 Button(localized("Copy")) { appState.workflow.copyAnswer() }
                     .buttonStyle(.kukuSecondary)
+                    .disabled(appState.workflow.isWriting)
                 Button(labels.primary) {
                     if appState.workflow.pendingAction == nil {
                         Task { await appState.workflow.insertAnswer() }
@@ -337,7 +343,7 @@ private struct AgentAnswerCard: View {
                     }
                 }
                 .buttonStyle(.kukuPrimary)
-                .disabled(appState.workflow.isWriting)
+                .disabled(appState.workflow.isWriting || appState.workflow.answerInsertionAttempted)
             }
         }
         .padding(KukuLayout.cardPadding)
