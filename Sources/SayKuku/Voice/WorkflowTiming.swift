@@ -42,9 +42,9 @@ struct WorkflowTiming: Codable, Equatable, Sendable {
     enum Result: String, Codable, Sendable {
         /// Written into the app, or the Agent's action ran.
         case completed
-        /// Left on the copy card because writing failed or was off.
+        /// Copied to the clipboard after a write failure.
         case copied
-        /// The Agent's answer or action card is waiting.
+        /// An answer, manual copy, verification notice or action is waiting.
         case shown
         case failed, cancelled
     }
@@ -56,7 +56,7 @@ struct WorkflowTiming: Codable, Equatable, Sendable {
     var connectMilliseconds: Int?
     var steps: [Step] = []
     var route: Route?
-    /// "changed", "unchanged", or the `DictationRefinement.Fallback` that kept the first pass.
+    /// "changed", "unchanged", "userSkipped", or the `DictationRefinement.Fallback` that kept the first pass.
     var refinement: String?
     /// The `TextWriteOutcome` of the write.
     var insertion: String?

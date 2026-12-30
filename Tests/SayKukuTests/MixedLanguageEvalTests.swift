@@ -7,10 +7,10 @@ struct MixedLanguageRuleTests {
     @Test("the fixture has 40 distinct samples, each written by the rules it measures")
     func fixtureFormat() throws {
         let data = try Data(contentsOf: MixedLanguageSample.fixtureURL)
-        let objects = try #require(try JSONSerialization.jsonObject(with: data) as? [[String: String]])
+        let objects = try #require(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         #expect(objects.count == 40)
         for object in objects {
-            #expect(Set(object.keys) == ["spoken", "expected"], "\(object)")
+            #expect(Set(object.keys).isSubset(of: ["spoken", "expected", "facts", "exclude"]), "\(object)")
         }
 
         let samples = try MixedLanguageSample.loadFixture()
@@ -19,8 +19,31 @@ struct MixedLanguageRuleTests {
             for text in [sample.spoken, sample.expected] {
                 #expect(!text.isEmpty && text == text.trimmingCharacters(in: .whitespacesAndNewlines), "\(text)")
             }
+            #expect(sample.factFailures(in: sample.expected).isEmpty)
             #expect(MixedLanguageRule.violations(actual: sample.expected, expected: sample.expected).isEmpty, "\(sample.expected)")
         }
+    }
+
+    @Test("well-formatted speech can still lose a name, date, condition, unit or negation")
+    func facts() throws {
+        let samples = try MixedLanguageSample.loadFixture()
+        for (index, phrase, error) in [
+            (8, "没问题", "有问题"), (14, "她", "他"), (14, "周四", "周五"), (17, "200 MB", "1200 MB"),
+            (18, "15%", "15 元"), (19, "5 楼", "十五楼"), (21, "没修", "维修"),
+            (26, "可以合了", "可以喝了"), (26, "可以合了", "不可以合了"), (31, "404", "404.5")
+        ] {
+            let sample = samples[index - 1]
+            let changed = sample.expected.replacingOccurrences(of: phrase, with: error)
+            #expect(MixedLanguageRule.violations(actual: changed, expected: sample.expected).isEmpty)
+            #expect(!sample.factFailures(in: changed).isEmpty)
+        }
+        #expect(samples[20].factFailures(in: "还有三个 bug 没有修，星期五之前搞定。").isEmpty)
+        #expect(!samples[39].factFailures(in: "周三，不对，周四跟设计团队 sync 一下。").isEmpty)
+        let payment = MixedLanguageSample(spoken: "给小李付五百元", expected: "给小李付 500 元。",
+                                          facts: [["小李"], ["500 元", "五百元"]], exclude: nil)
+        #expect(payment.factFailures(in: "付给小李五百元。").isEmpty)
+        #expect(!payment.factFailures(in: "给小王付 500 元。").isEmpty)
+        #expect(!payment.factFailures(in: "给小李付 1500 元。").isEmpty)
     }
 
     @Test("Chinese needs a space before and after English words and digits")
@@ -74,6 +97,7 @@ struct MixedLanguageEvalTests {
         let samples = try MixedLanguageSample.loadFixture()
         var passed = 0
         var errors = 0
+        var factMismatches = 0
         var ruleFailures: [MixedLanguageRule: Int] = [:]
         var runs: [LiveDictationEval.Dictation] = []
 
@@ -103,7 +127,10 @@ struct MixedLanguageEvalTests {
             } else {
                 let broken = MixedLanguageRule.violations(actual: actual, expected: sample.expected)
                 for rule in broken { ruleFailures[rule, default: 0] += 1 }
-                verdict = "FAIL" + (broken.isEmpty ? "" : " (\(broken.map(\.rawValue).joined(separator: ", ")))")
+                let facts = sample.factFailures(in: actual)
+                if !facts.isEmpty { factMismatches += 1 }
+                let details = broken.map(\.rawValue) + facts
+                verdict = "FAIL" + (details.isEmpty ? "" : " (\(details.joined(separator: ", ")))")
             }
             print("""
             [\(name)] \(verdict)
@@ -119,6 +146,7 @@ struct MixedLanguageEvalTests {
         print("""
 
         Mixed-language eval: \(passed)/\(samples.count) passed (\(rate)%), \(errors) errors
+        Samples with fact mismatches: \(factMismatches)
         Rule failures: \(rules.joined(separator: ", "))
         \(LiveDictationEval.refinementSummary(runs))
         """)

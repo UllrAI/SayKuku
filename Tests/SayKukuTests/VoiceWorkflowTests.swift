@@ -72,7 +72,15 @@ struct VoiceWorkflowTests {
             state.settings.historyRetention = .off
             try await startListening(state)
             state.workflow.finishDictation()
-            try #require(await eventually { state.workflow.dictationPhase == .success })
+            let expected: VoiceWorkflow.DictationPhase = outcome == .verified ? .success : .copyReady
+            try #require(await eventually { state.workflow.dictationPhase == expected })
+            if outcome == .deliveredUnverified {
+                #expect(!state.workflow.canUndoLastWrite)
+                #expect(state.workflow.hasUnclaimedResult)
+                #expect(state.workflow.pendingCopyText == "Hello world.")
+                #expect(state.workflow.copyNotice == localized("Tried to insert. Check the text."))
+                #expect(environment.pasteboard.string(forType: .string) == nil)
+            }
             #expect(state.data.historyEntries.isEmpty)
             #expect(state.data.usageStatistics.days.reduce(0) { $0 + $1.characters } == (outcome == .verified ? 11 : 0))
             if outcome == .verified {
@@ -417,7 +425,7 @@ struct VoiceWorkflowTests {
         state.workflow.finishDictation()
         #expect(await eventually { state.workflow.dictationPhase == .copyReady })
         #expect(state.workflow.pendingCopyText == "Hello world.")
-        #expect(NSPasteboard.general.string(forType: .string) == "Hello world.")
+        #expect(environment.pasteboard.string(forType: .string) == "Hello world.")
         #expect(state.data.historyEntries.first?.status == .completed)
         #expect(!state.workflow.canUndoLastWrite)
     }
@@ -732,10 +740,8 @@ struct VoiceWorkflowTests {
         #expect(state.workflow.pendingAnswerText == "A programming language.")
         #expect(text.writes.isEmpty)
         #expect(state.workflow.hasUnclaimedResult)
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
-        state.workflow.copyAnswer(to: pasteboard)
-        #expect(pasteboard.string(forType: .string) == "A programming language.")
+        state.workflow.copyAnswer()
+        #expect(environment.pasteboard.string(forType: .string) == "A programming language.")
         #expect(!state.workflow.hasUnclaimedResult)
         #expect(state.workflow.pendingCopyText.isEmpty)
 
@@ -953,7 +959,8 @@ struct VoiceWorkflowTests {
         #expect(memory.value.contains("Private project"))
         #expect(domain.value.contains("domain_profile"))
 
-        state.workflow.contextItems.removeAll { $0.kind == .selectedText || $0.kind == .memory }
+        state.workflow.removeContextItem(try #require(state.workflow.contextItems.first { $0.kind == .selectedText }))
+        state.workflow.removeContextItem(memory)
         state.workflow.finishAgentListening()
         #expect(await eventually { reasoning.agentContexts.count == 1 })
         #expect(!reasoning.agentContexts[0].contains { $0.kind == .selectedText || $0.kind == .memory })
@@ -1376,38 +1383,6 @@ struct MicrophoneTestTests {
         #expect(audio.cancelCount == 1)
         #expect(state.workflow.dictationPhase == .listening)
     }
-}
-
-/// No sound cues and a saved key, so a workflow can start.
-@MainActor
-private func makeState(_ environment: AppStateTestEnvironment, _ dependencies: AppState.Dependencies) throws -> AppState {
-    let state = environment.makeState(dependencies: dependencies)
-    state.settings.soundCuesEnabled = false
-    try state.settings.saveAPIKey("test")
-    return state
-}
-
-/// Polls on the main actor, so workflow tasks can run between checks, for up to about two seconds.
-@MainActor
-private func eventually(_ condition: () -> Bool) async -> Bool {
-    for _ in 0..<200 {
-        if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return condition()
-}
-
-/// The pill shows only after the engine start finishes, which happens on a task of its own.
-@MainActor
-private func startListening(_ state: AppState) async throws {
-    state.workflow.startDictation()
-    try #require(await eventually { state.workflow.dictationPhase == .listening })
-}
-
-@MainActor
-private func startAgentListening(_ state: AppState) async throws {
-    state.workflow.startAgent()
-    try #require(await eventually { state.workflow.agentPhase == .listening })
 }
 
 /// Dictates with a workspace ID, so the audio streams to realtime and `commit` fails with `error`.

@@ -33,7 +33,7 @@ You need macOS 14 or newer, an internet connection for Qwen processing, and your
 
 1. [Download the signed, notarized DMG](https://say.anikuku.com/en/download/) and drag SayKuku into Applications.
 2. Open the app and allow **Microphone** and **Accessibility** access when guided. Accessibility supports Fn and single-modifier gestures, reading an allowed selection, and writing to another app.
-3. Choose the Qwen region that matches your API key, enter the key, and add a Workspace ID if your account uses one. The key is stored in macOS Keychain.
+3. Choose the Qwen region that matches your API key. The key is saved in macOS Keychain. Enter a Workspace ID for realtime audio streaming and automatic stop. Leave it blank to send the recording after you stop.
 4. Put the cursor in a text field and press **Fn**. Press **Fn twice** and ask a question to try Voice Agent—no selection needed. To rewrite text, select it first and say what to change.
 
 If Fn conflicts with a macOS keyboard setting, follow the in-app guidance or use the configurable global shortcuts. The [setup guide (Chinese)](https://say.anikuku.com/guide/) covers permissions and Qwen configuration.
@@ -47,23 +47,27 @@ If Fn conflicts with a macOS keyboard setting, follow the in-app guidance or use
 
 ## Privacy and data
 
+This table describes the code on this branch. For the downloadable app, see the [published privacy guide](https://say.anikuku.com/privacy/) (Chinese).
+
 | Data or permission | What SayKuku does |
 | --- | --- |
-| Microphone | Captures audio only for Voice Input, Voice Agent, or a microphone level test. Voice audio goes to the selected Qwen region; the level test is neither saved nor uploaded. |
+| Microphone | Captures audio only for Voice Input, Voice Agent, or a microphone level test. Voice audio goes to the selected Qwen region. A realtime connection failure may send the same audio again for batch processing. Changing the region, workspace or key cancels active voice requests. The level test is neither saved nor uploaded. |
 | Voice Agent context | Selected text, current app, window title, and visible text in the current window are allowed by default. Clipboard text and the Safari/Chrome page URL are off by default. Each source has a switch in **Settings → Privacy**. Visible text is limited to 2,000 characters and is sent only with that request, without being stored in History or logs. Voice Input does not read screen text. |
+| Recent context | By default, Voice Agent can include up to three turns from the same app in the last 30 minutes, including excerpts of selections. A verified insertion in the same field is also available for edits for five minutes. Review or remove items before stopping. **Settings → Voice Agent → Clear conversations** clears this context while preserving History and Undo. Turning off a context source or continuous conversation also clears recent turns. |
+| Writing and copying | Voice Agent asks before replacing a selection it did not receive in full. If delivery is uncertain, check the target before pasting again. Results waiting for manual copy stay until you copy or close them. |
 | Voice Input context | With **Use text near the cursor** on (the default), Voice Input sends up to 800 characters before and 200 after the cursor in the focused text field, leaving out any selection, so names, terms, and similar-sounding words match what you are writing. It goes only with that request and is not stored in History or logs. Turn it off in **Settings → Voice Input**. Password fields, secure input, and password managers are never read. |
-| Voice Input cleanup | **Automatic cleanup** removes fillers, repeats, and self-corrections during recognition. **Automatic paragraphs and lists** is on by default; turning it off retains explicitly dictated formatting. **Cleanup preference → Prefer quality** sends the transcript, never the audio or nearby cursor text, to a Qwen text model in the same region for one extra check. Long text uses a compact prompt and waits up to 12 seconds; short text waits up to 2 seconds. Failures keep the first result. **Prefer speed** is the default for users who have not chosen a preference and skips this check. **Keep spoken wording** preserves fillers and repeats. Each app can override these choices in **Settings → Voice Input → Per-app settings**. |
+| Voice Input cleanup | **Automatic cleanup** removes fillers, repeats, and self-corrections during recognition. **Automatic paragraphs and lists** is on by default; turning it off retains explicitly dictated formatting. **Cleanup preference → Prefer quality** sends the transcript, never the audio or nearby cursor text, to a Qwen text model in the same region for one extra check. The check can also include vocabulary, app tone and writing preferences. It waits for the reply and keeps the first result on failure. A request has a 45-second timeout and some failures allow one retry. **Prefer speed** is the default for users who have not chosen a preference and skips this check. **Keep spoken wording** preserves fillers and repeats. Each app can override these choices in **Settings → Voice Input → Per-app settings**. |
 | Local data | The API key is stored in this Mac’s Keychain. History, Memory, correction suggestions, and local usage totals are saved in `~/Library/Application Support/SayKuku/store.json`; saved recordings are in `~/Library/Application Support/SayKuku/Audio/*.wav`. |
 | History defaults | New history is kept for 30 days and recording storage is on by default. Starred entries are exempt from automatic deletion. **Settings → History → Don’t keep** stops new history and recordings; it does not delete older entries. |
 | Local usage statistics | Daily totals contain counts, speaking time, app names, and task categories, without text or audio. Collection starts with this feature; older history is not backfilled. Days follow the local time zone at collection and weeks follow regional preferences. Comparisons use equal numbers of complete days with uninterrupted collection. History deletion does not clear totals. Pause or clear them separately in **Settings → Privacy**. Turning off **Current app** omits app names from new statistics. |
 | Usage analytics | Release builds send a random installation ID, app version, fixed event names, and the character count of completed output to a self-hosted Umami service. No speech, text content, window titles, URLs, or API key is included. This is on by default and can be turned off in **Settings → Privacy**. Development builds and tests do not send it. |
-| Update checks | Release builds check a version file after launch and periodically; automatic checks can be turned off in **Settings → About**. Updates open the download page in your browser rather than installing inside the app. |
+| Update checks | Release builds use Sparkle to check, download, verify and install updates. Automatic checks and background downloads are enabled by default. Manage both in **Settings → About**. Verified background updates install when you quit. |
 
 SayKuku blocks recording and content access in secure text fields and known password managers. Private browsing windows are not detected separately. It does not request Input Monitoring permission or record keystrokes. Read the [full privacy and permissions explanation (Chinese)](https://say.anikuku.com/privacy/) before enabling optional context sources.
 
 ## Build and contribute
 
-The project uses Swift 6, SwiftUI, AppKit, and Swift Package Manager, with no third-party Swift package dependencies. It targets macOS 14+; packaging requires Xcode 26 or newer for the macOS 26 SDK.
+The project uses Swift 6, SwiftUI, AppKit, and Swift Package Manager. [Sparkle](https://github.com/sparkle-project/Sparkle) handles software updates. It targets macOS 14+; packaging requires Xcode 26 or newer for the macOS 26 SDK.
 
 ```bash
 swift test

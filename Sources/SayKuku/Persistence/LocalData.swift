@@ -310,6 +310,14 @@ final class LocalData {
         }
     }
 
+    /// An answer is already complete when the user chooses Insert on its card.
+    func recordAnswerInsertion(_ outcome: TextWriteOutcome, historyID: UUID?) {
+        guard let historyID, let index = historyEntries.firstIndex(where: { $0.id == historyID }),
+              historyEntries[index].mode == .agent, historyEntries[index].status == .completed else { return }
+        historyEntries[index].timing?.insertion = String(describing: outcome)
+        if outcome == .deliveredUnverified { historyEntries[index].status = .unverified }
+    }
+
     /// Earlier builds saved these placeholders as detail; clear them so they stay out of the UI and prompts.
     private static let legacyPlaceholderDetails: Set<String> = ["手动添加", "Added manually", "来自纠正记忆", "From correction memory"]
 

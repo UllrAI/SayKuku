@@ -5,6 +5,7 @@ import SwiftUI
 
 private struct PendingExternalAction {
     let response: AgentResponse
+    let engine: SearchEngine
     let historyID: UUID?
     let session: AgentSession?
 }
@@ -61,9 +62,11 @@ final class VoiceWorkflow {
     var dictationIsListening: Bool { dictationPhase == .starting || dictationPhase == .listening }
     var agentIsListening: Bool { agentPhase == .starting || agentPhase == .listening }
     var canPromoteFnTap: Bool { fnTap != nil && dictationIsListening }
-    var contextItems: [ContextItem] = []
+    private(set) var contextItems: [ContextItem] = []
     var agentCommand = ""
-    var liveTranscript = ""
+    private(set) var liveTranscript = ""
+    private var refinementTask: Task<DictationRefinement.Outcome, Error>?
+    var isRefining: Bool { refinementTask != nil }
     var inputLevel = 0.0
     private(set) var recordingInput: AudioInputSelection?
     private(set) var recordingInputNotice: RecordingInputNotice? {
@@ -75,7 +78,7 @@ final class VoiceWorkflow {
     @ObservationIgnored private var inputFeedbackTask: Task<Void, Never>?
     private struct AnswerCard {
         enum Content {
-            case answer(TextTargetSnapshot)
+            case answer(TextTargetSnapshot, historyID: UUID?)
             case action(PendingExternalAction)
         }
 
@@ -84,16 +87,26 @@ final class VoiceWorkflow {
         let height: CGFloat
         let content: Content
         var wasCopied = false
+        var insertionAttempted = false
+        var canShare = true
         var status: String?
     }
 
-    private(set) var pendingCopyText = "" { didSet { hasCopiedPendingText = false } }
+    private(set) var pendingCopyText = ""
+    private(set) var copyResultID = UUID()
+    private(set) var copyNotice: String?
     private(set) var hasCopiedPendingText = false
     private var answerCard: AnswerCard?
+    var answerReplacesSelection: Bool {
+        guard case .answer(let snapshot, _) = answerCard?.content else { return false }
+        return snapshot.hasSelection
+    }
+    var answerInsertionAttempted: Bool { answerCard?.insertionAttempted == true }
     var pendingAnswerText: String { answerCard?.text ?? "" }
     var answerCardHeight: CGFloat { answerCard?.height ?? OverlayLayout.answerCardHeights.lowerBound }
     var pendingAnswerStatus: String? { answerCard?.status }
     var pendingAction: AgentResponse? { externalAction?.response }
+    var pendingSearchEngine: SearchEngine? { externalAction?.engine }
 
     private var externalAction: PendingExternalAction? {
         guard case .action(let action) = answerCard?.content else { return nil }
@@ -133,6 +146,7 @@ final class VoiceWorkflow {
     @ObservationIgnored private let audioCapture: any AudioCapturing
     @ObservationIgnored private let realtimeClient: any RealtimeTranscribing
     @ObservationIgnored private let reasoningClient: any Reasoning
+    @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private let textInteraction: any TextWriting
     @ObservationIgnored private let actionExecutor: @MainActor (AgentResponse, SearchEngine) async throws -> Void
     @ObservationIgnored private let soundCues = SoundCues()
@@ -143,9 +157,25 @@ final class VoiceWorkflow {
     @ObservationIgnored private var uploadTask: Task<Void, Error>?
     @ObservationIgnored private var chunkContinuation: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var targetSnapshot: TextTargetSnapshot?
-    @ObservationIgnored private var activeDictationFormat: EffectiveDictationFormat?
-    /// Read once from the captured target, so realtime, its batch fallback and batch-only dictation send the same text.
-    @ObservationIgnored private var activeCursorContext: DictationCursorContext?
+    /// Frozen when the target is captured, shared by every network step of the same request.
+    private struct Request {
+        let apiKey: String
+        let configuration: QwenConfiguration
+        let recognitionLanguage: RecognitionLanguage
+        let autoStop: Bool
+        let matchAppTone: Bool
+        let continuousConversation: Bool
+        let contextSources: Set<ContextItem.Kind>
+        let domains: Set<DomainPreset>
+        let automaticWriteBack: Bool
+        let engine: SearchEngine
+        let format: EffectiveDictationFormat
+        let cursorContext: DictationCursorContext?
+        let transcriptionPrompt: String
+        let refinementPrompt: String
+    }
+
+    @ObservationIgnored private var activeRequest: Request?
     private enum FnTap {
         case awaitingConfirmation(AsyncStream<Data>?)
         case confirmed
@@ -154,16 +184,17 @@ final class VoiceWorkflow {
 
     /// A tap starts one capture immediately; the second tap can reuse it for Voice Agent.
     @ObservationIgnored private var fnTap: FnTap?
-    private var historyRetries: Set<UUID> = []
+    private var historyRetries: [UUID: Task<Void, Never>] = [:]
     /// Recent Voice Agent turns for continuous conversation. Memory only, so quitting clears them.
-    @ObservationIgnored private var sessions: [AgentSession] = []
+    private var sessions: [AgentSession] = []
     @ObservationIgnored private var activeAgentSessions: [AgentSession] = []
-    @ObservationIgnored private var lastVerifiedWrite: VerifiedWrite?
+    private var lastVerifiedWrite: VerifiedWrite?
     /// Keep the original dictation through Agent revisions, and separately track what Undo reverses.
     @ObservationIgnored private var lastWriteUsage = WriteUsage()
     @ObservationIgnored private var executingActionHistoryID: UUID?
     @ObservationIgnored private var workflowGeneration = 0
     @ObservationIgnored private var realtimeSessionID = UUID()
+    @ObservationIgnored private var receivingRealtimeText = false
     @ObservationIgnored private var recordingLimitTask: Task<Void, Never>?
     /// Shortcut to a running microphone for the current recording, for its trace.
     @ObservationIgnored private var micStartDuration: Duration?
@@ -189,10 +220,42 @@ final class VoiceWorkflow {
         audioCapture = dependencies.audioCapture
         realtimeClient = dependencies.realtimeClient
         reasoningClient = dependencies.reasoningClient
-        textInteraction = dependencies.textInteraction
+        pasteboard = dependencies.pasteboard
+        textInteraction = dependencies.textInteraction ?? TextInteraction(pasteboard: dependencies.pasteboard)
         actionExecutor = dependencies.actionExecutor
         systemPermissions = dependencies.systemPermissions
         isSensitiveInput = dependencies.isSensitiveInput
+    }
+
+    var hasRecentConversation: Bool {
+        if sessions.contains(where: { $0.expiresAt > .now }) { return true }
+        guard let lastVerifiedWrite else { return false }
+        return lastVerifiedWrite.canShare && lastVerifiedWrite.isRecent && !lastVerifiedWrite.text.isEmpty
+    }
+
+    func clearRecentConversation() {
+        privacyChanged(.agent)
+    }
+
+    /// Undo keeps its local target. A closed privacy scope must never feed a later request.
+    func privacyChanged(_ change: AppSettings.VoicePrivacyChange) {
+        if change == .account {
+            for task in historyRetries.values { task.cancel() }
+        }
+        if change != .cursor {
+            sessions = []
+            activeAgentSessions = []
+            contextItems = []
+            lastVerifiedWrite?.canShare = false
+            answerCard?.canShare = false
+        }
+        let stopAgent = change != .cursor && (agentPhase.isCancellable || pendingAction != nil)
+        let stopDictation = change != .agent && dictationPhase.isCancellable
+        guard stopAgent || stopDictation else { return }
+        cancelWorkflow()
+        playStopCueIfRecording()
+        activity = .idle
+        showOverlayFeedback(localized("Settings changed. Start again."), symbol: "hand.raised")
     }
 
     func prepareMicrophone() {
@@ -250,6 +313,13 @@ final class VoiceWorkflow {
         else { startDictation() }
     }
 
+    /// Cancel only the optional second pass. Esc still cancels the entire workflow.
+    func useFirstDraft() {
+        guard dictationPhase == .processing else { return }
+        refinementTask?.cancel()
+        refinementTask = nil
+    }
+
     func cancelDictation() {
         guard dictationPhase != .idle else { return }
         cancelWorkflow()
@@ -273,6 +343,7 @@ final class VoiceWorkflow {
             confirmFnTapDictation()
             guard dictationPhase == .listening else { return }
         }
+        guard let request = activeRequest else { cancelDictation(); return }
         let recording = stopRecording()
         let trace = WorkflowTrace(
             mode: .dictation, stopReason: reason, micStart: micStartDuration, connect: realtimeConnectDuration
@@ -282,10 +353,7 @@ final class VoiceWorkflow {
         playSoundCue(.stop)
         let historyID = data.beginHistoryEntry(mode: .dictation, recording: recording, snapshot: targetSnapshot)
         let snapshot = targetSnapshot
-        let format = activeDictationFormat ?? settings.dictationFormat(for: snapshot?.bundleID)
-        activeDictationFormat = nil
-        let cursorContext = activeCursorContext
-        activeCursorContext = nil
+        activeRequest = nil
         let upload = uploadTask
         let realtimeSession = realtimeSessionID
         targetSnapshot = nil
@@ -294,8 +362,8 @@ final class VoiceWorkflow {
         workflowTask = Task { [weak self] in
             await self?.completeDictation(
                 recording, historyID: historyID, snapshot: snapshot,
-                upload: upload, realtimeSession: realtimeSession, format: format,
-                cursorContext: cursorContext, trace: trace, generation: generation
+                upload: upload, realtimeSession: realtimeSession, request: request,
+                trace: trace, generation: generation
             )
         }
     }
@@ -308,12 +376,22 @@ final class VoiceWorkflow {
         beginVoiceWorkflow(mode: .agent)
     }
 
+    func removeContextItem(_ item: ContextItem) {
+        guard contextItems.contains(where: { $0.id == item.id }) else { return }
+        contextItems.removeAll { $0.id == item.id }
+        if item.kind == .selectedText, let targetSnapshot,
+           lastVerifiedWrite?.overlapsSelection(in: targetSnapshot) == true {
+            contextItems.removeAll { $0.kind == .previousOutput }
+        }
+    }
+
     func finishAgentListening(reason: WorkflowTiming.StopReason = .manual) {
         guard agentPhase == .listening else {
             // Stopped before the microphone opened, so nothing was recorded.
             if agentPhase == .starting { dismissAgent() }
             return
         }
+        guard let request = activeRequest else { dismissAgent(); return }
         let recording = stopRecording()
         let trace = WorkflowTrace(mode: .agent, stopReason: reason, micStart: micStartDuration, connect: nil)
         playSoundCue(.stop)
@@ -321,9 +399,8 @@ final class VoiceWorkflow {
         let snapshot = targetSnapshot
         let context = contextItems
         let conversation = activeAgentSessions
-        // Settings can change while the recording is saved; the request uses the ones it started with.
-        let key = settings.apiKey
-        let requestConfiguration = settings.configuration
+        contextItems = []
+        activeRequest = nil
         targetSnapshot = nil
         activeAgentSessions = []
         let generation = workflowGeneration
@@ -332,13 +409,13 @@ final class VoiceWorkflow {
             await self?.processAgentRecording(
                 recording, historyID: historyID, snapshot: snapshot,
                 context: context, conversation: conversation,
-                apiKey: key, configuration: requestConfiguration, trace: trace, generation: generation
+                request: request, trace: trace, generation: generation
             )
         }
     }
 
     func dismissAgent() {
-        guard agentPhase != .hidden else { return }
+        guard agentPhase != .hidden, !(agentPhase == .answerReady && isWriting) else { return }
         cancelWorkflow()
         playStopCueIfRecording()
         withAnimation(Motion.snappy) { activity = .idle }
@@ -356,7 +433,7 @@ final class VoiceWorkflow {
         hasCopiedPendingText = copyToPasteboard(pendingCopyText)
     }
 
-    private func copyToPasteboard(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+    private func copyToPasteboard(_ text: String) -> Bool {
         pasteboard.clearContents()
         return pasteboard.setString(text, forType: .string)
     }
@@ -375,7 +452,7 @@ final class VoiceWorkflow {
         let generation = workflowGeneration
         let usageAdjustment = lastWriteUsage.undo
         do {
-            let replacement = try textInteraction.replacementSnapshot(for: lastVerifiedWrite)
+            let replacement = try textInteraction.replacementSnapshot(for: lastVerifiedWrite, matching: nil)
             let outcome = try await write(lastVerifiedWrite.target.selectedText, to: replacement)
             if outcome == .verified, let adjustment = usageAdjustment {
                 data.adjustDictationUsage(adjustment.receipt, subtract: !adjustment.wasRemoval)
@@ -402,14 +479,14 @@ final class VoiceWorkflow {
     }
 
     func dismissAnswer() {
-        guard agentPhase == .answerReady else { return }
+        guard agentPhase == .answerReady, !isWriting else { return }
         if let externalAction { data.updateHistory(externalAction.historyID, status: .cancelled) }
         answerCard = nil
         activity = .idle
     }
 
-    func copyAnswer(to pasteboard: NSPasteboard = .general) {
-        guard var card = answerCard, !card.text.isEmpty, copyToPasteboard(card.text, to: pasteboard) else { return }
+    func copyAnswer() {
+        guard !isWriting, var card = answerCard, !card.text.isEmpty, copyToPasteboard(card.text) else { return }
         card.wasCopied = true
         card.status = pendingAction == nil ? localized("Answer copied") : localized("Copied")
         answerCard = card
@@ -424,7 +501,7 @@ final class VoiceWorkflow {
         data.updateHistory(historyID, status: .processing)
         executingActionHistoryID = historyID
         let generation = workflowGeneration
-        let engine = settings.searchEngine
+        let engine = pendingExternalAction.engine
         agentCommand = action.intent ?? action.action.title
         withAnimation(Motion.panel) { activity = .agent(.processing) }
         // Stored as the workflow so the pill's cancel button stops a running shortcut.
@@ -451,20 +528,36 @@ final class VoiceWorkflow {
 
     func insertAnswer() async {
         guard !startsPaused else { return }
-        guard !isWriting, let card = answerCard, case .answer(let snapshot) = card.content else { return }
+        guard !isWriting, let card = answerCard, !card.insertionAttempted,
+              case .answer(let snapshot, let historyID) = card.content else { return }
         let answer = card.text
         do {
             let outcome = try await write(answer, to: snapshot)
+            data.recordAnswerInsertion(outcome, historyID: historyID)
             guard answerCard?.id == card.id else { return }
-            lastVerifiedWrite = outcome == .verified ? VerifiedWrite(target: snapshot, text: answer) : nil
             lastWriteUsage = WriteUsage()
+            guard outcome == .verified else {
+                lastVerifiedWrite = nil
+                answerCard?.insertionAttempted = true
+                answerCard?.status = localized("Tried to insert. Check the text.")
+                return
+            }
+            lastVerifiedWrite = VerifiedWrite(target: snapshot, text: answer, canShare: answerCard?.canShare == true)
             dismissAnswer()
             showOverlayFeedback(localized("Inserted"), symbol: "checkmark")
         } catch {
             if answerCard?.id == card.id {
-                answerCard?.status = localized("The text field changed. Copy the answer instead.")
+                answerCard?.insertionAttempted = true
+                answerCard?.status = (error as? TextInteractionError) == .pasteboardChanged
+                    ? TextInteractionError.pasteboardChanged.localizedDescription
+                    : localized("The text field changed. Copy the answer instead.")
             }
         }
+    }
+
+    func dismissCopiedResult(id: UUID) {
+        guard hasCopiedPendingText, copyResultID == id else { return }
+        dismissCopyFallback()
     }
 
     func dismissCopyFallback() {
@@ -474,7 +567,7 @@ final class VoiceWorkflow {
     }
 
     func retryDictation(_ id: UUID) async {
-        guard !startsPaused, !Task.isCancelled, !historyRetries.contains(id) else { return }
+        guard !startsPaused, !Task.isCancelled, historyRetries[id] == nil else { return }
         guard let index = data.historyEntries.firstIndex(where: { $0.id == id }),
               data.historyEntries[index].canRetryTranscription else { return }
         let entry = data.historyEntries[index]
@@ -482,19 +575,26 @@ final class VoiceWorkflow {
             showToast(QwenError.missingConfiguration.localizedDescription, symbol: "key.fill")
             return
         }
-        historyRetries.insert(id)
-        defer { historyRetries.remove(id) }
+        let request = makeRequest(for: nil, mode: .dictation)
         data.historyEntries[index].status = .processing
         data.historyEntries[index].errorMessage = nil
-        let format = settings.dictationFormat(for: nil)
+        let retry = Task { await self.retry(entry, request: request) }
+        historyRetries[id] = retry
+        defer { historyRetries[id] = nil }
+        await withTaskCancellationHandler { await retry.value } onCancel: { retry.cancel() }
+    }
+
+    private func retry(_ entry: HistoryEntry, request: Request) async {
+        let id = entry.id
+        let format = request.format
         do {
             let wav = try await data.audio(for: entry)
             try Task.checkCancellation()
             let result = try await reasoningClient.transcribeAudio(
-                apiKey: settings.apiKey,
-                configuration: settings.configuration,
+                apiKey: request.apiKey,
+                configuration: request.configuration,
                 wav: wav,
-                recognitionLanguage: settings.recognitionLanguage,
+                recognitionLanguage: request.recognitionLanguage,
                 numberFormat: format.numberFormat,
                 cleanup: format.cleanup,
                 structure: format.structure,
@@ -504,14 +604,14 @@ final class VoiceWorkflow {
                 keepEndingPunctuation: format.keepEndingPunctuation,
                 expressionPreference: "",
                 cursorContext: nil,
-                memoryPrompt: renderMemoryPrompt(.transcription)
+                memoryPrompt: request.transcriptionPrompt
             )
             try Task.checkCancellation()
             // Refined like the dictation it replays, with the same History-only settings as above:
             // no app, so no tone and no expression preference.
             let cleaned = try await refined(
                 SpeechDisfluencyCleaner.dictation(result, mode: format.cleanup),
-                format: format, targetApp: nil
+                request: request, targetApp: nil
             )
             try Task.checkCancellation()
             let output = format.keepEndingPunctuation
@@ -521,14 +621,24 @@ final class VoiceWorkflow {
         } catch is CancellationError {
             data.updateHistory(id, status: .cancelled)
         } catch {
-            data.updateHistory(id, status: .failed, errorMessage: localizedError(error))
+            if Task.isCancelled { data.updateHistory(id, status: .cancelled) }
+            else { data.updateHistory(id, status: .failed, errorMessage: localizedError(error)) }
         }
     }
 
     private enum VoiceWorkflowMode: Sendable { case dictation, agent }
 
     private func beginVoiceWorkflow(mode: VoiceWorkflowMode, pendingFnTap: Bool = false) {
-        guard !startsPaused else { return }
+        guard !startsPaused, !isWriting else { return }
+        guard !hasUnclaimedResult else {
+            overlayController?.resetAnchor()
+            overlayController?.refresh()
+            let reminder = localized("Finish or close the current result first.")
+            if let card = answerCard {
+                if !card.insertionAttempted { answerCard?.status = reminder }
+            } else { showOverlayFeedback(reminder, symbol: "hand.raised") }
+            return
+        }
         cancelWorkflow()
         activity = .idle
         // Shortcuts usually fire from another app, so explain on the overlay and open the fix.
@@ -585,6 +695,10 @@ final class VoiceWorkflow {
                     }
                 )
             }
+            guard generation == workflowGeneration else {
+                signposter.endInterval("Fn to Pill", pillInterval)
+                return
+            }
             guard !snapshot.isSensitive else { throw TextInteractionError.sensitiveTarget }
             overlayController?.anchor(to: snapshot)
             prepareWorkflow(mode: mode, snapshot: snapshot)
@@ -630,37 +744,68 @@ final class VoiceWorkflow {
         }
     }
 
+    private var allowedContextSources: Set<ContextItem.Kind> {
+        var sources: Set<ContextItem.Kind> = []
+        if settings.selectedTextAllowed { sources.insert(.selectedText) }
+        if settings.currentAppAllowed { sources.insert(.app) }
+        if settings.windowTitleAllowed { sources.insert(.window) }
+        if settings.clipboardAllowed { sources.insert(.clipboard) }
+        if settings.browserPageAllowed { sources.insert(.browser) }
+        if settings.screenTextAllowed { sources.insert(.screen) }
+        return sources
+    }
+
+    private func makeRequest(for snapshot: TextTargetSnapshot?, mode: VoiceWorkflowMode) -> Request {
+        let format = settings.dictationFormat(for: snapshot?.bundleID)
+        return Request(
+            apiKey: settings.apiKey, configuration: settings.configuration,
+            recognitionLanguage: settings.recognitionLanguage, autoStop: settings.autoStop,
+            matchAppTone: settings.matchAppTone, continuousConversation: settings.continuousConversation,
+            contextSources: allowedContextSources, domains: settings.selectedDomains,
+            automaticWriteBack: settings.automaticAgentWriteBack, engine: settings.searchEngine,
+            format: format,
+            cursorContext: mode == .dictation && settings.cursorContextAllowed
+                ? snapshot.flatMap { DictationCursorContext(snapshot: $0) } : nil,
+            transcriptionPrompt: mode == .dictation ? renderMemoryPrompt(.transcription) : "",
+            refinementPrompt: mode == .dictation && format.refine ? renderMemoryPrompt(.refinement) : ""
+        )
+    }
+
     private func prepareWorkflow(mode: VoiceWorkflowMode, snapshot: TextTargetSnapshot) {
         targetSnapshot = snapshot
-        activeDictationFormat = mode == .dictation ? settings.dictationFormat(for: snapshot.bundleID) : nil
-        // `DictationCursorContext` itself refuses sensitive targets.
-        activeCursorContext = mode == .dictation && settings.cursorContextAllowed
-            ? DictationCursorContext(snapshot: snapshot) : nil
+        // A second Fn tap promotes the same capture without changing its destination.
+        let request = activeRequest ?? makeRequest(for: snapshot, mode: mode)
+        activeRequest = request
         liveTranscript = ""
         inputLevel = 0
         pendingCopyText = ""
         activeAgentSessions = []
         guard mode == .agent else { return }
-        let conversation = settings.continuousConversation
+        let conversation = request.continuousConversation && settings.continuousConversation
             ? AgentSession.conversation(in: sessions, app: snapshot.bundleID)
             : []
         activeAgentSessions = conversation
+        // Permission changes between Fn taps may narrow the original capture, never expand it.
+        let sources = request.contextSources.intersection(allowedContextSources)
         contextItems = ContextCollector.collect(
             snapshot: snapshot,
-            selectedTextAllowed: settings.selectedTextAllowed,
-            currentAppAllowed: settings.currentAppAllowed,
-            windowTitleAllowed: settings.windowTitleAllowed,
-            clipboardAllowed: settings.clipboardAllowed,
-            browserPage: settings.browserPageAllowed ? textInteraction.browserPageAddress(in: snapshot) : nil,
-            screenText: settings.screenTextAllowed ? textInteraction.visibleText(in: snapshot) : "",
+            selectedTextAllowed: sources.contains(.selectedText),
+            currentAppAllowed: sources.contains(.app),
+            windowTitleAllowed: sources.contains(.window),
+            clipboardAllowed: sources.contains(.clipboard),
+            pasteboard: pasteboard,
+            browserPage: sources.contains(.browser) ? textInteraction.browserPageAddress(in: snapshot) : nil,
+            screenText: sources.contains(.screen) ? textInteraction.visibleText(in: snapshot) : "",
             sessions: conversation,
-            domains: settings.selectedDomains,
+            domains: request.domains.intersection(settings.selectedDomains),
             memory: data.memoryEntities
         )
         // After a deletion the last write is kept only for undo; there is nothing left to revise.
-        if let lastVerifiedWrite, lastVerifiedWrite.isRecent, !lastVerifiedWrite.text.isEmpty,
+        if let lastVerifiedWrite, lastVerifiedWrite.canShare, lastVerifiedWrite.isRecent, !lastVerifiedWrite.text.isEmpty,
+           lastVerifiedWrite.target.sameField(as: snapshot),
            let expected = lastVerifiedWrite.expectedValue,
            snapshot.valueBefore == expected,
+           snapshot.selectionWasShared(in: contextItems) || !lastVerifiedWrite.overlapsSelection(in: snapshot),
            textInteraction.currentValue(of: lastVerifiedWrite.target) == expected {
             contextItems.append(ContextCollector.previousOutputItem(lastVerifiedWrite.text))
         }
@@ -692,26 +837,26 @@ final class VoiceWorkflow {
 
     /// Chunks recorded before the connection is ready wait in the stream.
     private func connectRealtime(streaming chunks: AsyncStream<Data>, generation: Int) {
-        let shouldAutoStop = settings.autoStop
-        let selectedRecognitionLanguage = settings.recognitionLanguage
-        let format = activeDictationFormat ?? settings.dictationFormat(for: targetSnapshot?.bundleID)
+        guard let request = activeRequest else { return }
+        let format = request.format
         let targetApp = format.targetAppName(for: targetSnapshot)
-        let cursorContext = activeCursorContext
-        let memoryPrompt = renderMemoryPrompt(.transcription)
         let realtimeSession = UUID()
         realtimeSessionID = realtimeSession
+        receivingRealtimeText = true
         realtimeConnectDuration = nil
         let connectStarted = ContinuousClock.now
         let connectInterval = signposter.beginInterval("realtime connect", id: signposter.makeSignpostID())
-        uploadTask = Task { [weak self, realtimeClient, apiKey = settings.apiKey, configuration = settings.configuration, selectedRecognitionLanguage, format, targetApp, cursorContext, memoryPrompt] in
+        uploadTask = Task { [weak self, realtimeClient] in
+            try Task.checkCancellation()
             try await realtimeClient.connect(
                 session: realtimeSession,
-                apiKey: apiKey,
-                configuration: configuration,
-                autoStop: shouldAutoStop,
+                apiKey: request.apiKey,
+                configuration: request.configuration,
+                autoStop: request.autoStop,
                 onSpeechStopped: {
                     Task { @MainActor in
-                        guard let self, self.workflowGeneration == generation, self.dictationIsListening else { return }
+                        guard let self, self.workflowGeneration == generation,
+                              self.realtimeSessionID == realtimeSession, self.dictationIsListening else { return }
                         self.finishDictation(reason: .autoStop)
                     }
                 },
@@ -719,21 +864,22 @@ final class VoiceWorkflow {
                     // Read here: the main actor may get to it only after the final text.
                     let receivedAt = ContinuousClock.now
                     Task { @MainActor in
-                        guard let self, self.workflowGeneration == generation else { return }
+                        guard let self, self.workflowGeneration == generation,
+                              self.realtimeSessionID == realtimeSession,
+                              self.dictationIsListening || self.dictationPhase == .processing else { return }
                         self.processingTrace?.noteRealtimeText(at: receivedAt)
-                        guard self.dictationIsListening else { return }
-                        self.liveTranscript = transcript
+                        if self.receivingRealtimeText && !transcript.isEmpty { self.liveTranscript = transcript }
                     }
                 },
-                recognitionLanguage: selectedRecognitionLanguage,
+                recognitionLanguage: request.recognitionLanguage,
                 numberFormat: format.numberFormat,
                 cleanup: format.cleanup,
                 structure: format.structure,
                 targetApp: targetApp,
                 keepEndingPunctuation: format.keepEndingPunctuation,
                 expressionPreference: format.expressionPreference,
-                cursorContext: cursorContext,
-                memoryPrompt: memoryPrompt
+                cursorContext: request.cursorContext,
+                memoryPrompt: request.transcriptionPrompt
             )
             self?.signposter.endInterval("realtime connect", connectInterval)
             if self?.realtimeSessionID == realtimeSession {
@@ -863,9 +1009,9 @@ final class VoiceWorkflow {
     private func completeDictation(
         _ recording: AudioCapture.Recording, historyID: UUID?,
         snapshot: TextTargetSnapshot?, upload: Task<Void, Error>?,
-        realtimeSession: UUID, format: EffectiveDictationFormat,
-        cursorContext: DictationCursorContext?, trace: WorkflowTrace, generation: Int
+        realtimeSession: UUID, request: Request, trace: WorkflowTrace, generation: Int
     ) async {
+        let format = request.format
         await trace.measure(.saveRecording) {
             await persistHistoryAudio(recording, historyID: historyID, generation: generation)
         }
@@ -874,17 +1020,19 @@ final class VoiceWorkflow {
             let targetApp = format.targetAppName(for: snapshot)
             let firstPass = try await transcribe(
                 recording, upload: upload, realtimeSession: realtimeSession,
-                targetApp: targetApp, cursorContext: cursorContext,
-                format: format, trace: trace, generation: generation
+                targetApp: targetApp, request: request, trace: trace, generation: generation
             )
             trace.mark(.recognitionReady)
             try Task.checkCancellation()
             guard generation == workflowGeneration else { throw CancellationError() }
             // Realtime, its batch fallback, and batch-only dictation all arrive here; the pill stays on processing.
-            let transcript = try await refined(firstPass, format: format, targetApp: targetApp, trace: trace)
+            receivingRealtimeText = false
+            liveTranscript = firstPass
+            let transcript = try await refined(firstPass, request: request, targetApp: targetApp, trace: trace)
             trace.mark(.textReady)
             try Task.checkCancellation()
             guard generation == workflowGeneration else { throw CancellationError() }
+            liveTranscript = transcript
             guard !transcript.isEmpty else { throw QwenError.invalidResponse }
             guard let snapshot else { throw TextInteractionError.targetChanged }
             let output = format.keepEndingPunctuation
@@ -898,8 +1046,8 @@ final class VoiceWorkflow {
                 }
                 trace.mark(.writeFinished)
                 trace.setInsertion(outcome)
-                endTrace(trace, .completed, historyID: historyID)
-                data.updateHistory(historyID, status: .completed)
+                endTrace(trace, outcome == .verified ? .completed : .shown, historyID: historyID)
+                data.updateHistory(historyID, status: outcome == .verified ? .completed : .unverified)
                 let receipt = outcome == .verified
                     ? data.recordDictationUsage(text: raw, duration: recording.duration, snapshot: snapshot) : nil
                 try Task.checkCancellation()
@@ -907,17 +1055,24 @@ final class VoiceWorkflow {
                 let verifiedWrite = outcome == .verified ? VerifiedWrite(target: snapshot, text: raw) : nil
                 lastVerifiedWrite = verifiedWrite
                 lastWriteUsage = WriteUsage(origin: receipt, undo: receipt.map { (receipt: $0, wasRemoval: false) })
-                if let verifiedWrite {
-                    observeCorrection(writtenText: raw, snapshot: snapshot, writeID: verifiedWrite.id)
+                guard let verifiedWrite else {
+                    presentCopyFallback(raw, agent: false, copyImmediately: false, notice: localized("Tried to insert. Check the text."))
+                    analyticsHandler?(.voiceInput, raw.count)
+                    await realtimeClient.cancel(session: realtimeSession)
+                    return
                 }
-            } catch is TextInteractionError {
+                observeCorrection(writtenText: raw, snapshot: snapshot, writeID: verifiedWrite.id)
+            } catch let error as TextInteractionError {
                 // A write can still fail after a cancel; the copy fallback must not replace the user's
                 // clipboard or cover a newer recording.
                 try Task.checkCancellation()
                 guard generation == workflowGeneration else { throw CancellationError() }
-                endTrace(trace, .copied, historyID: historyID)
                 data.updateHistory(historyID, status: .completed)
-                presentCopyFallback(raw, agent: false)
+                presentCopyFallback(
+                    raw, agent: false, copyImmediately: error != .pasteboardChanged,
+                    notice: error == .pasteboardChanged ? error.localizedDescription : nil
+                )
+                endTrace(trace, hasCopiedPendingText ? .copied : .shown, historyID: historyID)
                 analyticsHandler?(.voiceInput, raw.count)
                 await realtimeClient.cancel(session: realtimeSession)
                 return
@@ -942,8 +1097,7 @@ final class VoiceWorkflow {
     private func processAgentRecording(
         _ recording: AudioCapture.Recording, historyID: UUID?,
         snapshot: TextTargetSnapshot?, context: [ContextItem],
-        conversation: [AgentSession], apiKey: String,
-        configuration: QwenConfiguration, trace: WorkflowTrace, generation: Int
+        conversation: [AgentSession], request: Request, trace: WorkflowTrace, generation: Int
     ) async {
         await trace.measure(.saveRecording) {
             await persistHistoryAudio(recording, historyID: historyID, generation: generation)
@@ -958,13 +1112,13 @@ final class VoiceWorkflow {
                 .joined(separator: "\n")
             let response = try await trace.measure(.agent) {
                 try await reasoningClient.respondToAudio(
-                    apiKey: apiKey,
-                    configuration: configuration,
+                    apiKey: request.apiKey,
+                    configuration: request.configuration,
                     wav: recording.wav,
                     context: context,
                     sessions: context.contains(where: { $0.kind == .session }) ? conversation : [],
                     textField: snapshot?.agentTextField ?? .absent,
-                    matchAppTone: settings.matchAppTone,
+                    matchAppTone: request.matchAppTone,
                     memoryPrompt: memoryPrompt
                 )
             }
@@ -975,13 +1129,11 @@ final class VoiceWorkflow {
                   !transcript.isEmpty else { throw QwenError.invalidResponse }
             let command = SpeechDisfluencyCleaner.clean(transcript, mode: .light)
             guard let snapshot else { throw TextInteractionError.targetChanged }
-            // An empty result is not worth keeping; the Session still records the deletion.
-            if response.deletesPrevious, let historyID { data.deleteHistoryEntry(historyID) }
             data.updateHistory(historyID, input: command)
             agentCommand = response.intent ?? response.action.title
             withAnimation(Motion.panel) { activity = .agent(.processing) }
             await executeAgent(
-                response, snapshot: snapshot, context: context,
+                response, snapshot: snapshot, context: context, request: request,
                 command: command, historyID: historyID, trace: trace, generation: generation
             )
         } catch is CancellationError {
@@ -998,9 +1150,9 @@ final class VoiceWorkflow {
     /// `upload` is nil when dictation skipped realtime, so the recording goes straight to batch recognition.
     private func transcribe(
         _ recording: AudioCapture.Recording, upload: Task<Void, Error>?,
-        realtimeSession: UUID, targetApp: String?, cursorContext: DictationCursorContext?,
-        format: EffectiveDictationFormat, trace: WorkflowTrace, generation: Int
+        realtimeSession: UUID, targetApp: String?, request: Request, trace: WorkflowTrace, generation: Int
     ) async throws -> String {
+        let format = request.format
         guard recording.hasNonzeroSamples else {
             throw QwenError.noSpeech
         }
@@ -1028,7 +1180,10 @@ final class VoiceWorkflow {
                 guard QwenError.allowsBatchFallback(after: error) else { throw error }
                 Log.qwen.notice("Realtime failed with \(Log.describe(error), privacy: .public); falling back to batch")
                 trace.setRoute(.fallback)
+                receivingRealtimeText = false
+                liveTranscript = ""
                 await realtimeClient.cancel(session: realtimeSession)
+                try Task.checkCancellation()
             }
         } else {
             trace.setRoute(.batch)
@@ -1036,18 +1191,18 @@ final class VoiceWorkflow {
         let started = ContinuousClock.now
         defer { trace.record(.batch, since: started) }
         let result = try await reasoningClient.transcribeAudio(
-            apiKey: settings.apiKey,
-            configuration: settings.configuration,
+            apiKey: request.apiKey,
+            configuration: request.configuration,
             wav: recording.wav,
-            recognitionLanguage: settings.recognitionLanguage,
+            recognitionLanguage: request.recognitionLanguage,
             numberFormat: format.numberFormat,
             cleanup: format.cleanup,
             structure: format.structure,
             targetApp: targetApp,
             keepEndingPunctuation: format.keepEndingPunctuation,
             expressionPreference: format.expressionPreference,
-            cursorContext: cursorContext,
-            memoryPrompt: renderMemoryPrompt(.transcription)
+            cursorContext: request.cursorContext,
+            memoryPrompt: request.transcriptionPrompt
         )
         return try SpeechDisfluencyCleaner.dictation(result, mode: format.cleanup)
     }
@@ -1056,8 +1211,9 @@ final class VoiceWorkflow {
     /// failed refinement, which keeps `text`; throws `CancellationError` when the workflow is cancelled,
     /// which cancels the request.
     private func refined(
-        _ text: String, format: EffectiveDictationFormat, targetApp: String?, trace: WorkflowTrace? = nil
+        _ text: String, request: Request, targetApp: String?, trace: WorkflowTrace? = nil
     ) async throws -> String {
+        let format = request.format
         guard format.cleanup == .light, format.refine,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
         let refinement = DictationRefinement.Settings(
@@ -1066,14 +1222,29 @@ final class VoiceWorkflow {
             targetApp: targetApp,
             keepEndingPunctuation: format.keepEndingPunctuation,
             expressionPreference: format.expressionPreference,
-            memoryPrompt: renderMemoryPrompt(.refinement)
+            memoryPrompt: request.refinementPrompt
         )
         let started = ContinuousClock.now
-        defer { trace?.record(.refine, since: started) }
-        let outcome = try await DictationRefinement.refine(
-            text, settings: refinement, apiKey: settings.apiKey,
-            configuration: settings.configuration, client: reasoningClient
-        )
+        let task = Task { [reasoningClient] in
+            try Task.checkCancellation()
+            return try await DictationRefinement.refine(
+                text, settings: refinement, apiKey: request.apiKey,
+                configuration: request.configuration, client: reasoningClient
+            )
+        }
+        // A History retry has no foreground trace and must not own the pill's button.
+        if let trace, processingTrace === trace { refinementTask = task }
+        defer {
+            trace?.record(.refine, since: started)
+            if let trace, processingTrace === trace { refinementTask = nil }
+        }
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        if task.isCancelled {
+            trace?.setRefinement("userSkipped")
+            return text
+        }
+        let outcome = try result.get()
         trace?.setRefinement(outcome.fallback?.rawValue ?? (outcome.text == text ? "unchanged" : "changed"))
         return outcome.text
     }
@@ -1087,72 +1258,109 @@ final class VoiceWorkflow {
         )
     }
 
+    private enum AgentDelivery: Equatable {
+        case completed, answer, confirmAction, unverified
+        case copy(automatically: Bool, notice: String?)
+
+        var historyStatus: HistoryStatus {
+            switch self {
+            case .confirmAction: .awaitingConfirmation
+            case .unverified: .unverified
+            default: .completed
+            }
+        }
+    }
+
+    private func deliverAgentText(
+        _ text: String, response: AgentResponse, snapshot: TextTargetSnapshot, context: [ContextItem],
+        automatic: Bool, trace: WorkflowTrace, generation: Int
+    ) async throws -> AgentDelivery {
+        guard automatic else {
+            guard !response.deletesPrevious else { throw AgentActionError.deleteNeedsInsert }
+            return .copy(automatically: false, notice: nil)
+        }
+        if response.target != .previous, !snapshot.selectionWasShared(in: context) { return .answer }
+        if AgentActionExecutor.replacesClippedText(response, context: context) {
+            return .copy(automatically: false, notice: nil)
+        }
+        do {
+            let target: TextTargetSnapshot
+            if response.target == .previous {
+                guard context.contains(where: { $0.kind == .previousOutput }),
+                      let lastVerifiedWrite, lastVerifiedWrite.canShare else { throw TextInteractionError.targetChanged }
+                target = try textInteraction.replacementSnapshot(for: lastVerifiedWrite, matching: snapshot)
+            } else {
+                target = snapshot
+            }
+            let priorOrigin = response.target == .previous ? lastWriteUsage.origin : nil
+            let outcome = try await trace.measure(.insert) { try await write(text, to: target) }
+            trace.setInsertion(outcome)
+            try Task.checkCancellation()
+            guard generation == workflowGeneration else { throw CancellationError() }
+            guard outcome == .verified else {
+                lastVerifiedWrite = nil
+                lastWriteUsage = WriteUsage()
+                return .unverified
+            }
+            let removedReceipt = response.deletesPrevious ? priorOrigin : nil
+            if let removedReceipt { data.adjustDictationUsage(removedReceipt, subtract: true) }
+            lastVerifiedWrite = VerifiedWrite(target: target, text: text)
+            lastWriteUsage = WriteUsage(
+                origin: response.deletesPrevious ? nil : priorOrigin,
+                undo: removedReceipt.map { (receipt: $0, wasRemoval: true) }
+            )
+            resultCanUndo = true
+            return .completed
+        } catch let error as TextInteractionError {
+            guard !response.deletesPrevious else { throw error }
+            if error == .pasteboardChanged { return .copy(automatically: false, notice: error.localizedDescription) }
+            return .copy(automatically: true, notice: nil)
+        }
+    }
+
     private func executeAgent(
         _ response: AgentResponse, snapshot: TextTargetSnapshot,
-        context: [ContextItem], command: String, historyID: UUID?, trace: WorkflowTrace, generation: Int
+        context: [ContextItem], request: Request, command: String, historyID: UUID?, trace: WorkflowTrace, generation: Int
     ) async {
         do {
             try Task.checkCancellation()
             guard generation == workflowGeneration else { throw CancellationError() }
-            let output: String
-            var needsCopyFallback = false
-            var actionToConfirm: AgentResponse?
-            if response.action == .writeText {
-                // Generated text is final prose, not a speech trace; cleaning it could alter names or code.
-                guard let text = response.output, !text.isEmpty || response.deletesPrevious else {
-                    throw QwenError.invalidResponse
-                }
-                if settings.automaticAgentWriteBack, !AgentActionExecutor.replacesClippedText(response, context: context) {
-                    do {
-                        let writeTarget: TextTargetSnapshot
-                        if response.target == .previous {
-                            guard context.contains(where: { $0.kind == .previousOutput }),
-                                  let lastVerifiedWrite else { throw TextInteractionError.targetChanged }
-                            writeTarget = try textInteraction.replacementSnapshot(for: lastVerifiedWrite)
-                        } else {
-                            writeTarget = snapshot
-                        }
-                        let priorOrigin = response.target == .previous ? lastWriteUsage.origin : nil
-                        let outcome = try await trace.measure(.insert) {
-                            try await write(text, to: writeTarget)
-                        }
-                        trace.setInsertion(outcome)
-                        let removedReceipt = outcome == .verified && response.deletesPrevious ? priorOrigin : nil
-                        if let removedReceipt { data.adjustDictationUsage(removedReceipt, subtract: true) }
-                        try Task.checkCancellation()
-                        guard generation == workflowGeneration else { throw CancellationError() }
-                        lastVerifiedWrite = outcome == .verified ? VerifiedWrite(target: writeTarget, text: text) : nil
-                        lastWriteUsage = WriteUsage(
-                            origin: outcome == .verified && !response.deletesPrevious ? priorOrigin : nil,
-                            undo: removedReceipt.map { (receipt: $0, wasRemoval: true) }
-                        )
-                        resultCanUndo = outcome == .verified
-                    } catch let error as TextInteractionError {
-                        // A deletion has no text to copy instead.
-                        guard !text.isEmpty else { throw error }
-                        needsCopyFallback = true
-                    }
+            guard let output = response.actionPayload else { throw QwenError.invalidResponse }
+            let delivery: AgentDelivery
+            switch response.action {
+            case .writeText:
+                delivery = try await deliverAgentText(
+                    output, response: response, snapshot: snapshot, context: context,
+                    automatic: request.automaticWriteBack && settings.automaticAgentWriteBack,
+                    trace: trace, generation: generation
+                )
+            case .answer:
+                delivery = .answer
+            case .openURL, .webSearch, .runShortcut:
+                try AgentActionExecutor.validate(response, engine: request.engine)
+                if AgentActionExecutor.needsConfirmation(response, context: context) {
+                    delivery = .confirmAction
                 } else {
-                    guard !text.isEmpty else { throw AgentActionError.deleteNeedsInsert }
-                    needsCopyFallback = true
+                    try await actionExecutor(response, request.engine)
+                    delivery = .completed
                 }
-                output = text
-            } else if response.action == .answer {
-                guard let text = response.output, !text.isEmpty else { throw QwenError.invalidResponse }
-                output = text
-            } else if AgentActionExecutor.needsConfirmation(response, context: context) {
-                // Checked now so the card never offers an action that cannot run.
-                try AgentActionExecutor.validate(response, engine: settings.searchEngine)
-                actionToConfirm = response
-                output = response.url ?? response.query ?? response.shortcutName ?? ""
-            } else {
-                resultCanUndo = false
-                try await actionExecutor(response, settings.searchEngine)
-                output = response.url ?? response.query ?? response.shortcutName ?? ""
             }
             try Task.checkCancellation()
             guard generation == workflowGeneration else { throw CancellationError() }
-            let session: AgentSession? = settings.continuousConversation
+            if response.deletesPrevious {
+                // Only a verified deletion has no result worth keeping in History.
+                guard delivery == .completed else {
+                    endTrace(trace, .shown, historyID: historyID)
+                    data.updateHistory(historyID, status: .unverified)
+                    activity = .idle
+                    showOverlayFeedback(localized("Tried to delete. Check the text."), symbol: "exclamationmark.triangle")
+                    return
+                }
+                if let historyID { data.deleteHistoryEntry(historyID) }
+            } else {
+                data.updateHistory(historyID, output: output, status: delivery.historyStatus)
+            }
+            let session: AgentSession? = request.continuousConversation && settings.continuousConversation
                 ? AgentSession(
                     app: snapshot.bundleID,
                     contextSummary: QwenReasoningClient.sessionContextSummary(context: context, response: response),
@@ -1160,34 +1368,29 @@ final class VoiceWorkflow {
                     response: output,
                     expiresAt: .now.addingTimeInterval(AgentSession.ttl)
                 ) : nil
-            data.updateHistory(
-                historyID, input: command, output: output,
-                status: actionToConfirm == nil ? .completed : .awaitingConfirmation
-            )
-            if actionToConfirm == nil {
+            if delivery != .confirmAction {
                 data.recordAgentUsage(response)
                 analyticsHandler?(.voiceAgent, response.action == .writeText || response.action == .answer ? output.count : 0)
+                if let session { sessions = AgentSession.appending(session, to: sessions) }
             }
-            if actionToConfirm == nil, let session { sessions = AgentSession.appending(session, to: sessions) }
-            let result: WorkflowTiming.Result = needsCopyFallback ? .copied
-                : response.action == .answer || actionToConfirm != nil ? .shown : .completed
-            endTrace(trace, result, historyID: historyID)
-            if needsCopyFallback {
-                presentCopyFallback(output, agent: true, copyImmediately: settings.automaticAgentWriteBack)
-                return
-            }
-            if response.action == .answer || actionToConfirm != nil {
-                let content: AnswerCard.Content
-                if let actionToConfirm {
-                    content = .action(PendingExternalAction(response: actionToConfirm, historyID: historyID, session: session))
-                } else {
-                    content = .answer(snapshot)
-                }
+            switch delivery {
+            case .copy(let automatically, let notice):
+                presentCopyFallback(output, agent: true, copyImmediately: automatically, notice: notice)
+                endTrace(trace, hasCopiedPendingText ? .copied : .shown, historyID: historyID)
+            case .unverified:
+                endTrace(trace, .shown, historyID: historyID)
+                presentCopyFallback(output, agent: true, copyImmediately: false, notice: localized("Tried to insert. Check the text."))
+            case .answer, .confirmAction:
+                endTrace(trace, .shown, historyID: historyID)
+                let content: AnswerCard.Content = delivery == .confirmAction
+                    ? .action(PendingExternalAction(response: response, engine: request.engine, historyID: historyID, session: session))
+                    : .answer(snapshot, historyID: historyID)
                 answerCard = AnswerCard(text: output, height: OverlayLayout.answerCardHeight(for: output), content: content)
                 withAnimation(Motion.panel) { activity = .agent(.answerReady) }
-                return
+            case .completed:
+                endTrace(trace, .completed, historyID: historyID)
+                await showAgentResult(generation: generation)
             }
-            await showAgentResult(generation: generation)
         } catch is CancellationError {
             endTrace(trace, .cancelled, historyID: historyID)
             data.updateHistory(historyID, status: .cancelled)
@@ -1263,16 +1466,24 @@ final class VoiceWorkflow {
         Task { [realtimeClient] in await realtimeClient.cancel(session: realtimeSession) }
         targetSnapshot = nil
         activeAgentSessions = []
-        activeDictationFormat = nil
-        activeCursorContext = nil
+        activeRequest = nil
+        contextItems = []
+        receivingRealtimeText = false
+        liveTranscript = ""
+        refinementTask = nil
+        processingTrace = nil
         pendingCopyText = ""
+        copyNotice = nil
+        hasCopiedPendingText = false
         answerCard = nil
         resultCanUndo = false
         overlayFeedback = nil
     }
 
-    private func presentCopyFallback(_ text: String, agent: Bool, copyImmediately: Bool = true) {
+    private func presentCopyFallback(_ text: String, agent: Bool, copyImmediately: Bool, notice: String?) {
+        copyResultID = UUID()
         pendingCopyText = text
+        copyNotice = notice
         if copyImmediately { copyPendingText() }
         withAnimation(Motion.panel) {
             if agent { activity = .agent(.copyReady) }
@@ -1295,7 +1506,12 @@ final class VoiceWorkflow {
         uploadTask?.cancel()
         activity = .idle
         targetSnapshot = nil
-        activeCursorContext = nil
+        activeRequest = nil
+        activeAgentSessions = []
+        contextItems = []
+        receivingRealtimeText = false
+        liveTranscript = ""
+        refinementTask = nil
         let message = localizedError(error)
         let symbol = (error as? QwenError)?.symbol ?? "exclamationmark"
         if (error as? QwenError) == .noSpeech {
@@ -1369,9 +1585,8 @@ final class VoiceWorkflow {
     }
 
     private func observeCorrection(writtenText: String, snapshot: TextTargetSnapshot, writeID: UUID) {
-        guard settings.learnFromCorrections, let before = snapshot.valueBefore, let range = snapshot.selectedRange else { return }
+        guard settings.learnFromCorrections, let before = snapshot.valueBefore, let range = snapshot.fieldRange else { return }
         let source = before as NSString
-        guard range.location >= 0, range.length >= 0, NSMaxRange(NSRange(location: range.location, length: range.length)) <= source.length else { return }
         let expected = source.replacingCharacters(in: NSRange(location: range.location, length: range.length), with: writtenText)
         let writtenRange = range.location..<(range.location + (writtenText as NSString).length)
         Task { @MainActor [weak self] in

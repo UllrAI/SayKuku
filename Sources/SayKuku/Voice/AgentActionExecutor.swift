@@ -30,7 +30,7 @@ enum AgentActionExecutor {
     ) async throws {
         if let url = try validate(response, engine: engine) {
             guard openURL(url) else { throw AgentActionError.openFailed }
-        } else if response.action == .runShortcut, let name = response.shortcutName {
+        } else if response.action == .runShortcut, let name = response.actionPayload {
             try await runShortcut(named: name)
         }
     }
@@ -39,19 +39,19 @@ enum AgentActionExecutor {
     /// Returns the address to open for links and searches.
     @discardableResult
     static func validate(_ response: AgentResponse, engine: SearchEngine) throws -> URL? {
+        guard let payload = response.actionPayload else { throw QwenError.invalidResponse }
         switch response.action {
         case .writeText, .answer:
             return nil
         case .openURL:
-            guard let url = webURL(response.url) else { throw QwenError.invalidResponse }
+            guard let url = webURL(payload) else { throw QwenError.invalidResponse }
             return url
         case .webSearch:
-            guard let query = response.query, !query.isEmpty, let url = engine.url(for: query) else {
+            guard let url = engine.url(for: payload) else {
                 throw QwenError.invalidResponse
             }
             return url
         case .runShortcut:
-            guard response.shortcutName?.isEmpty == false else { throw QwenError.invalidResponse }
             return nil
         }
     }
@@ -74,9 +74,9 @@ enum AgentActionExecutor {
     }
 
     /// Only plain web links; credentials such as `https://google.com@evil.com` would disguise the real host.
-    private static func webURL(_ value: String?) -> URL? {
-        guard let value, let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased()),
-              url.user == nil, url.password == nil else { return nil }
+    private static func webURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased()),
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
         return url
     }
 

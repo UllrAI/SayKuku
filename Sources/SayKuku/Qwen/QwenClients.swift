@@ -779,6 +779,7 @@ struct QwenReasoningClient: Reasoning {
         memoryPrompt: String = ""
     ) async throws -> AgentResponse {
         for attempt in 0..<2 {
+            try Task.checkCancellation()
             var instructions = Self.makeAgentInstructions(memoryPrompt: memoryPrompt, matchAppTone: matchAppTone)
             if attempt > 0 {
                 instructions += "\nYour previous response could not be decoded. Return one complete JSON object matching the schema exactly, including a non-empty transcript and the field required by the selected action."
@@ -816,7 +817,7 @@ struct QwenReasoningClient: Reasoning {
                   let result = try? JSONDecoder().decode(AgentResponse.self, from: data),
                   let transcript = result.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !transcript.isEmpty,
-                  Self.hasRequiredPayload(result) else { continue }
+                  result.actionPayload != nil else { continue }
             return result
         }
         return nil
@@ -829,16 +830,6 @@ struct QwenReasoningClient: Reasoning {
             return [trimmed]
         }
         return [trimmed, String(trimmed[first...last])]
-    }
-
-    private static func hasRequiredPayload(_ response: AgentResponse) -> Bool {
-        switch response.action {
-        case .writeText: response.output?.isEmpty == false || response.deletesPrevious
-        case .answer: response.output?.isEmpty == false
-        case .openURL: response.url?.isEmpty == false
-        case .webSearch: response.query?.isEmpty == false
-        case .runShortcut: response.shortcutName?.isEmpty == false
-        }
     }
 
     static let memoryExtractionInstructions = """
@@ -981,6 +972,7 @@ struct QwenReasoningClient: Reasoning {
     private func perform(_ request: URLRequest, model: String) async throws -> (Data, URLResponse) {
         let bytes = request.httpBody?.count ?? 0
         for attempt in 0..<2 {
+            try Task.checkCancellation()
             let started = ContinuousClock.now
             do {
                 let result = try await URLSession.shared.data(for: request)

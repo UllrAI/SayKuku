@@ -2,16 +2,6 @@ import Foundation
 import Testing
 @testable import SayKuku
 
-/// Files are written and removed in background tasks, so poll briefly instead of asserting immediately.
-@MainActor
-private func eventually(_ condition: () -> Bool) async -> Bool {
-    for _ in 0..<100 {
-        if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return false
-}
-
 private func historyEntry(_ text: String, audioFilename: String? = nil) -> HistoryEntry {
     HistoryEntry(mode: .dictation, app: "Tests", durationSeconds: 1, input: text, output: text, audioFilename: audioFilename)
 }
@@ -555,6 +545,27 @@ struct PersistenceTests {
         state.data.deleteHistoryEntry(id)
         #expect(state.data.historyEntries.isEmpty)
         #expect(try await store.audio(named: filename) == Data("audio".utf8))
+    }
+
+    @Test("unverified delivery survives a round trip and keeps a status older versions can decode")
+    func unverifiedHistoryCompatibility() throws {
+        struct PreviousEntry: Decodable {
+            enum Status: String, Decodable { case processing, awaitingConfirmation, completed, failed, cancelled }
+            var status: Status
+            var audioFilename: String?
+        }
+        var entry = historyEntry("hello", audioFilename: "voice.wav")
+        entry.status = .unverified
+        let encoded = try JSONEncoder().encode(entry)
+        let previous = try JSONDecoder().decode(PreviousEntry.self, from: encoded)
+        #expect(previous.status == .completed)
+        #expect(previous.audioFilename == entry.audioFilename)
+        let restored = try JSONDecoder().decode(HistoryEntry.self, from: encoded)
+        #expect(restored == entry)
+        #expect(restored.status == .unverified)
+        entry.status = .failed
+        #expect(entry.canRetryTranscription)
+        #expect(try JSONDecoder().decode(HistoryEntry.self, from: JSONEncoder().encode(entry)) == entry)
     }
 
     @Test("legacy history without a status remains readable")

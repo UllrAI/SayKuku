@@ -83,7 +83,17 @@ enum DictationStructure {
 
     /// Preview complete paragraphs only; partial JSON and the intermediate draft stay hidden.
     static func preview(_ response: String, usesAppTone: Bool = false) -> String {
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(response.utf8)) else { return "" }
+        // A delta can end after a complete paragraph but before the array or object closes.
+        // Close only containers, never an unfinished string, and always decode the entire envelope.
+        var candidate = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch candidate.last {
+        case "]": candidate.append("}")
+        case ",": candidate.removeLast(); candidate.append("]}")
+        case "\"": candidate.append("]}")
+        case "}": break
+        default: return ""
+        }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: Data(candidate.utf8)) else { return "" }
         return reply.paragraphs.map { appTone(render($0, draft: reply.draft), reply: reply, enabled: usesAppTone) } ?? ""
     }
 }

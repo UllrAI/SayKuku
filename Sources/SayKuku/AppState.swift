@@ -64,6 +64,7 @@ final class AppState {
     /// Nil in development builds and tests.
     let analytics: AppAnalytics?
 
+    @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private let reasoningClient: any Reasoning
     @ObservationIgnored private var shortcutController: ShortcutController?
     @ObservationIgnored private var mainWindowOpener: OpenWindowAction?
@@ -100,12 +101,13 @@ final class AppState {
     static let mainWindowID = "main"
 
     /// The microphone, Qwen, focused-app and permission services the voice workflows drive; tests pass fakes.
-    struct Dependencies {
+    @MainActor struct Dependencies {
+        var pasteboard: NSPasteboard = .general
         var audioCapture: any AudioCapturing
         var audioInputDevices: AudioInputDevices? = nil
         var realtimeClient: any RealtimeTranscribing
         var reasoningClient: any Reasoning
-        var textInteraction: any TextWriting
+        var textInteraction: (any TextWriting)? = nil
         var systemPermissions: SystemPermissionController
         var isSensitiveInput: @MainActor () -> Bool = {
             TextInteraction.isSensitiveWithoutAccessibility(
@@ -123,7 +125,6 @@ final class AppState {
                 audioInputDevices: AudioInputDevices(),
                 realtimeClient: QwenRealtimeClient(),
                 reasoningClient: QwenReasoningClient(),
-                textInteraction: TextInteraction(),
                 systemPermissions: SystemPermissionController()
             )
         }
@@ -143,6 +144,7 @@ final class AppState {
         let data = LocalData(store: store, settings: settings, persistenceDelay: persistenceDelay)
         self.data = data
         workflow = VoiceWorkflow(settings: settings, data: data, dependencies: dependencies)
+        pasteboard = dependencies.pasteboard
         reasoningClient = dependencies.reasoningClient
         systemPermissions = dependencies.systemPermissions
         let systemPermissions = dependencies.systemPermissions
@@ -162,6 +164,7 @@ final class AppState {
             audioCapture.selectInput(uid: self.settings.inputDeviceUID)
             if wasTesting { self.microphoneTest.start() }
         }
+        settings.voicePrivacyChangeHandler = { [weak self] change in self?.workflow.privacyChanged(change) }
         settings.qwenConnectionChangeHandler = { [weak self] in self?.invalidateConnectionTest() }
         settings.historyRetentionChangeHandler = { [weak self] in self?.data.cleanExpiredHistory() }
         data.toastHandler = { [weak self] text, symbol in self?.showToast(text, symbol: symbol) }
@@ -288,8 +291,8 @@ final class AppState {
 
     func copyText(_ text: String) {
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
         showToast(localized("Copied"), symbol: "doc.on.doc")
     }
 

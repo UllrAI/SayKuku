@@ -33,6 +33,7 @@ enum ContextCollector {
         currentAppAllowed: Bool,
         windowTitleAllowed: Bool,
         clipboardAllowed: Bool,
+        pasteboard: NSPasteboard? = nil,
         browserPage: String?,
         screenText: String,
         sessions: [AgentSession],
@@ -56,8 +57,7 @@ enum ContextCollector {
         if windowTitleAllowed, !snapshot.windowTitle.isEmpty {
             items.append(ContextItem(kind: .window, symbol: "macwindow", title: localized("Window title"), value: snapshot.windowTitle))
         }
-        if clipboardAllowed, !PasteboardPolicy.isPrivate(NSPasteboard.general.types ?? []),
-           let clipboard = NSPasteboard.general.string(forType: .string), !clipboard.isEmpty {
+        if clipboardAllowed, let pasteboard, let clipboard = clipboardText(from: pasteboard) {
             items.append(textItem(
                 kind: .clipboard,
                 symbol: "clipboard",
@@ -103,9 +103,20 @@ enum ContextCollector {
         return items
     }
 
-    /// Query and fragment can carry OAuth codes or reset tokens, so only the page address is sent.
+    @MainActor
+    private static func clipboardText(from pasteboard: NSPasteboard) -> String? {
+        let change = pasteboard.changeCount
+        guard !PasteboardPolicy.isPrivate(pasteboard.types ?? []),
+              let text = pasteboard.string(forType: .string), !text.isEmpty,
+              pasteboard.changeCount == change else { return nil }
+        return text
+    }
+
+    /// Non-web URLs can expose local paths or inline data. Drop credentials, query and fragment too.
     static func pageAddress(_ url: String) -> String? {
-        guard var components = URLComponents(string: url) else { return nil }
+        guard var components = URLComponents(string: url),
+              let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              components.host?.isEmpty == false else { return nil }
         components.user = nil
         components.password = nil
         components.query = nil

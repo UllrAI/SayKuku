@@ -34,6 +34,7 @@ struct DictationShortRegressionEvalTests {
         let raw: String
         let text: String
         let failures: [String]
+        var factFailures: [String]? = nil
         let milliseconds: Int
         let fallback: String?
         let error: String?
@@ -90,6 +91,9 @@ struct DictationShortRegressionEvalTests {
                     for try await rows in group {
                         for row in rows {
                             try file.write(contentsOf: encoder.encode(row) + Data([10]))
+                            if let facts = row.factFailures, !facts.isEmpty {
+                                print("Facts \(row.id) \(row.candidate) \(row.arm): \(facts.joined(separator: ", "))")
+                            }
                             print("Short \(row.id) \(row.candidate) \(row.arm): \(row.failures.isEmpty ? "PASS" : row.failures.joined(separator: "; ")), \(row.milliseconds) ms, \(row.fallback ?? "no fallback"), \(row.error ?? "no error")")
                         }
                     }
@@ -135,7 +139,8 @@ struct DictationShortRegressionEvalTests {
             let first = (try? SpeechDisfluencyCleaner.dictation(reply.text, mode: .light)) ?? ""
             let firstMilliseconds = WorkflowTrace.milliseconds(started.duration(to: .now))
             let firstRow = Row(id: sample.id, category: sample.category, candidate: candidate, arm: "realtime", raw: reply.raw,
-                text: first, failures: sample.failures(first), milliseconds: firstMilliseconds, fallback: nil, error: nil)
+                text: first, failures: sample.failures(first), factFailures: sample.mixed?.factFailures(in: first),
+                milliseconds: firstMilliseconds, fallback: nil, error: nil)
             let outcome: DictationRefinement.Outcome
             if candidate != "production" {
                 let instructions = legacyFlash
@@ -153,7 +158,8 @@ struct DictationShortRegressionEvalTests {
                     configuration: live.configuration, client: QwenReasoningClient())
             }
             return [firstRow, Row(id: sample.id, category: sample.category, candidate: candidate, arm: "realtime-flash", raw: first,
-                text: outcome.text, failures: sample.failures(outcome.text), milliseconds: WorkflowTrace.milliseconds(started.duration(to: .now)),
+                text: outcome.text, failures: sample.failures(outcome.text), factFailures: sample.mixed?.factFailures(in: outcome.text),
+                milliseconds: WorkflowTrace.milliseconds(started.duration(to: .now)),
                 fallback: outcome.fallback?.rawValue, error: nil)]
         } catch {
             return ["realtime", "realtime-flash"].map { arm in

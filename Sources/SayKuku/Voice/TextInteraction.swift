@@ -10,6 +10,7 @@ enum TextInteractionError: LocalizedError {
     case sensitiveTarget
     case targetChanged
     case writeFailed
+    case pasteboardChanged
 
     var errorDescription: String? {
         switch self {
@@ -18,6 +19,7 @@ enum TextInteractionError: LocalizedError {
         case .sensitiveTarget: localized("SayKuku doesn’t work in password fields or password managers.")
         case .targetChanged: localized("The text field changed. Click back into it and try again.")
         case .writeFailed: localized("This app didn’t accept the text. Try again.")
+        case .pasteboardChanged: localized("Clipboard changed. Copy manually.")
         }
     }
 }
@@ -45,11 +47,53 @@ struct TextTargetSnapshot: @unchecked Sendable {
     /// The caret's screen rectangle in AppKit coordinates, for placing the overlay. Only read
     /// when the overlay follows the cursor.
     let caretFrame: CGRect?
+    /// Some editors expose the focused container but no text field.
+    var focusedContainer: AXUIElement?
 }
 
 extension TextTargetSnapshot {
     /// The display name tells the model what a niche app is; the bundle ID keeps it unambiguous.
     var promptAppName: String { "\(appName) (\(bundleID))" }
+
+    var hasSelection: Bool { !selectedText.isEmpty || (selectedRange?.length ?? 0) > 0 }
+
+    /// AX can return a selection from a container or from a different revision of the field.
+    /// Only use a range against the captured value when both describe the same selection.
+    var fieldRange: CFRange? {
+        guard selectionElement == nil, let range = selectedRange, let valueBefore else { return nil }
+        let value = valueBefore as NSString
+        guard range.location >= 0, range.length >= 0, range.location <= value.length - range.length else { return nil }
+        if !selectedText.isEmpty {
+            guard range.length == selectedText.utf16.count,
+                  value.substring(with: NSRange(location: range.location, length: range.length)) == selectedText else { return nil }
+        }
+        return range
+    }
+
+    func sameField(as other: TextTargetSnapshot) -> Bool {
+        appPID == other.appPID && bundleID == other.bundleID
+            && TextInteraction.sameElement(windowElement, other.windowElement)
+            && TextInteraction.sameElement(textElement, other.textElement)
+            && TextInteraction.sameElement(focusedContainer, other.focusedContainer)
+    }
+
+    func selectionWasShared(in context: [ContextItem]) -> Bool {
+        guard hasSelection else { return true }
+        guard !selectedText.isEmpty else { return false }
+        if let selectedRange {
+            guard selectedRange.length == selectedText.utf16.count,
+                  valueBefore == nil || fieldRange != nil else { return false }
+        }
+        return context.contains { $0.kind == .selectedText && !$0.isClipped && $0.value == selectedText }
+    }
+
+    func matchesField(value: String?, range: CFRange?, selection: String) -> Bool {
+        if let valueBefore, valueBefore != value { return false }
+        if let selectedRange, !(selectedRange == range) { return false }
+        if selectionElement == nil, valueBefore != nil, selectedRange != nil, fieldRange == nil { return false }
+        if selectedRange == nil, (range?.length ?? 0) > 0 { return false }
+        return selectionElement == nil ? selectedText == selection : selection.isEmpty
+    }
 
     var agentTextField: AgentTextField {
         if textElement != nil { return .focused }
@@ -62,16 +106,23 @@ struct VerifiedWrite {
     let target: TextTargetSnapshot
     let text: String
     let createdAt: Date = .now
+    var canShare = true
 
     var expectedValue: String? { TextInteraction.expectedValue(afterWriting: text, to: target) }
     var isRecent: Bool { Date.now.timeIntervalSince(createdAt) < 5 * 60 }
+
+    /// An unknown selection range cannot prove that the two sources are independent.
+    func overlapsSelection(in snapshot: TextTargetSnapshot) -> Bool {
+        guard snapshot.hasSelection else { return false }
+        guard let range = snapshot.fieldRange, range.length > 0, let original = target.fieldRange else { return true }
+        return range.location < original.location + text.utf16.count
+            && original.location < range.location + range.length
+    }
 }
 
 enum DictationTextJoiner {
     static func join(_ text: String, to snapshot: TextTargetSnapshot) -> String {
-        guard let previous = snapshot.valueBefore, let range = snapshot.selectedRange,
-              range.location >= 0, range.length >= 0,
-              range.location + range.length <= (previous as NSString).length,
+        guard let previous = snapshot.valueBefore, let range = snapshot.fieldRange,
               let first = text.utf16.first, let last = text.utf16.last else { return text }
 
         let source = previous as NSString
@@ -99,7 +150,7 @@ protocol TextWriting: AnyObject {
     func currentValue(of snapshot: TextTargetSnapshot) -> String?
     func browserPageAddress(in snapshot: TextTargetSnapshot) -> String?
     func visibleText(in snapshot: TextTargetSnapshot) -> String
-    func replacementSnapshot(for write: VerifiedWrite) throws -> TextTargetSnapshot
+    func replacementSnapshot(for write: VerifiedWrite, matching snapshot: TextTargetSnapshot?) throws -> TextTargetSnapshot
 }
 
 @MainActor
@@ -107,7 +158,11 @@ final class TextInteraction: TextWriting {
     typealias PasteboardItemSnapshot = [NSPasteboard.PasteboardType: Data]
     typealias PasteboardSnapshot = [PasteboardItemSnapshot]
 
-    private static let pasteSessionType = NSPasteboard.PasteboardType("com.saykuku.paste-session")
+    private let pasteboard: NSPasteboard
+
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
     private static let textRoles = Set(["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"])
     /// Keeps a slow or hung target app from stalling the main thread for the default ~6 s per AX call.
     private static let messagingTimeout: Float = 0.4
@@ -180,13 +235,12 @@ final class TextInteraction: TextWriting {
             selectedText: selection,
             valueBefore: value,
             isSensitive: sensitive,
-            caretFrame: caret
+            caretFrame: caret,
+            focusedContainer: element == nil ? focusedElement : nil
         )
     }
 
-    /// Returns the text field to write into, or nil when the focused window exposes none.
-    /// Electron and some web views hide their text fields from Accessibility, so a window
-    /// without one still gets a paste; `paste` then leaves the text on the clipboard.
+    /// A window alone cannot identify an editor. For hidden text fields require stable container focus.
     private func validate(_ snapshot: TextTargetSnapshot) throws -> AXUIElement? {
         guard !snapshot.isSensitive else { throw TextInteractionError.sensitiveTarget }
         guard !IsSecureEventInputEnabled() else { throw TextInteractionError.sensitiveTarget }
@@ -200,11 +254,12 @@ final class TextInteraction: TextWriting {
             ?? focusedElement.flatMap(window(of:))
             ?? copyAttribute(applicationElement(for: snapshot.appPID), kAXFocusedWindowAttribute)
         guard element != nil || currentWindow != nil else { throw TextInteractionError.noFocusedElement }
-        guard sameWindow(snapshot.windowElement, currentWindow) else {
-            throw TextInteractionError.targetChanged
-        }
-        if let original = snapshot.textElement {
-            guard let element, CFEqual(original, element) else { throw TextInteractionError.targetChanged }
+        guard Self.sameElement(snapshot.windowElement, currentWindow),
+              Self.sameElement(snapshot.textElement, element) else { throw TextInteractionError.targetChanged }
+        if element == nil {
+            guard let container = snapshot.focusedContainer,
+                  !Self.sameElement(container, currentWindow),
+                  Self.sameElement(container, focusedElement) else { throw TextInteractionError.targetChanged }
         }
         guard !isSensitive(element: element, bundleID: snapshot.bundleID),
               !isSensitive(element: focusedElement, bundleID: snapshot.bundleID) else {
@@ -217,15 +272,17 @@ final class TextInteraction: TextWriting {
             }
         }
 
-        if let element, snapshot.valueBefore != nil, snapshot.selectedRange != nil {
+        if let element {
             let range = selectedRange(of: element)
             let value = normalizedValue(of: element, selectedRange: range)
-            guard value == snapshot.valueBefore,
-                  range == snapshot.selectedRange,
-                  (snapshot.selectionElement != nil
-                    || selectedText(of: element, value: value, range: range) == snapshot.selectedText) else {
+            let selection = selectedText(of: element, value: value, range: range)
+            guard snapshot.matchesField(value: value, range: range, selection: selection) else {
                 throw TextInteractionError.targetChanged
             }
+        }
+        if let focusedElement, snapshot.selectionElement == nil, !Self.sameElement(focusedElement, element),
+           !selectedText(of: focusedElement, value: nil, range: nil).isEmpty {
+            throw TextInteractionError.targetChanged
         }
         return element
     }
@@ -350,15 +407,38 @@ final class TextInteraction: TextWriting {
         guard !snapshot.isSensitive, let window = snapshot.windowElement else { return "" }
         enableElectronAccessibility(for: snapshot.appPID)
         let deadline = ContinuousClock.now + ScreenText.timeBudget
-        var queue: [(element: AXUIElement, path: [Int])] = [(window, [])]
+        typealias Entry = (element: AXUIElement, path: [Int], viewports: [CGRect])
+        var queue: [Entry] = [(window, [], NSScreen.screens.map(\.frame))]
         var next = 0
         let nodes = AnyIterator<ScreenText.Node> {
             guard next < queue.count else { return nil }
-            let (element, path) = queue[next]
+            let (element, path, parent) = queue[next]
             next += 1
-            let node = self.screenTextNode(element, path: path, focused: snapshot.textElement)
-            if node.descends { self.enqueueChildren(of: element, path: path, into: &queue) }
-            return node.node
+            let skip = ScreenText.Node(path: path, role: "", text: nil)
+            guard !Self.sameElement(snapshot.textElement, element),
+                  !Self.sameElement(snapshot.selectionElement, element) else { return skip }
+            let role = self.role(of: element)
+            guard !ScreenText.excludedRoles.contains(role),
+                  !(role == "AXTextArea" && self.hasSecureSubrole(element)) else { return skip }
+            let frame = self.screenFrame(of: element)
+            let viewports = ScreenText.viewports(for: role, frame: frame, parent: parent)
+            guard !viewports.isEmpty, ContinuousClock.now < deadline else { return skip }
+            if ScreenText.canRead(role: role, frame: frame, in: parent),
+               let text = self.visibleValue(of: element, role: role), !text.isEmpty {
+                return ScreenText.Node(path: path, role: role, text: text)
+            }
+            guard role != "AXTextArea", queue.count < ScreenText.nodeLimit else { return skip }
+            // An empty visible list is authoritative. Ordinary children can include offscreen rows.
+            let visible: [AXUIElement]? = self.copyAttribute(element, kAXVisibleChildrenAttribute)
+            let children = visible ?? self.childElements(of: element, includeVisible: false)
+            var siblings: [AXUIElement] = []
+            for child in children {
+                if queue.count >= ScreenText.nodeLimit || ContinuousClock.now >= deadline { break }
+                guard !siblings.contains(where: { CFEqual($0, child) }) else { continue }
+                queue.append((child, path + [siblings.count], viewports))
+                siblings.append(child)
+            }
+            return skip
         }
         let text = ScreenText.collect(IteratorSequence(nodes), deadline: deadline)
         Log.text.info(
@@ -367,35 +447,31 @@ final class TextInteraction: TextWriting {
         return text
     }
 
-    /// Reads a node's text only for text roles. Its children are skipped once it has text, so a cell and
-    /// the static text inside it aren't both read, and always for the focused field and password fields.
-    private func screenTextNode(
-        _ element: AXUIElement, path: [Int], focused: AXUIElement?
-    ) -> (node: ScreenText.Node, descends: Bool) {
-        if let focused, CFEqual(element, focused) { return (ScreenText.Node(path: path, role: "", text: nil), false) }
-        let elementRole = role(of: element)
-        if elementRole == "AXSecureTextField"
-            || (["AXTextField", "AXTextArea"].contains(elementRole) && hasSecureSubrole(element)) {
-            return (ScreenText.Node(path: path, role: "AXSecureTextField", text: nil), false)
-        }
-        guard ScreenText.textRoles.contains(elementRole) else {
-            return (ScreenText.Node(path: path, role: elementRole, text: nil), true)
-        }
-        let value: String? = copyAttribute(element, kAXValueAttribute)
-        let text: String? = value?.isEmpty == false ? value : copyAttribute(element, kAXTitleAttribute)
-        return (ScreenText.Node(path: path, role: elementRole, text: text), text?.isEmpty != false)
+    private func screenFrame(of element: AXUIElement) -> CGRect? {
+        guard let position: AXValue = copyAttribute(element, kAXPositionAttribute),
+              let size: AXValue = copyAttribute(element, kAXSizeAttribute) else { return nil }
+        var point = CGPoint.zero
+        var extent = CGSize.zero
+        guard AXValueGetValue(position, .cgPoint, &point), AXValueGetValue(size, .cgSize, &extent) else { return nil }
+        return appKitFrame(fromAX: CGRect(origin: point, size: extent))
     }
 
-    /// `childElements` merges several attributes that can list the same child. The queue never grows past
-    /// the node limit, since nodes beyond it would not be visited.
-    private func enqueueChildren(
-        of element: AXUIElement, path: [Int], into queue: inout [(element: AXUIElement, path: [Int])]
-    ) {
-        var siblings: [AXUIElement] = []
-        for child in childElements(of: element) where queue.count < ScreenText.nodeLimit {
-            guard !siblings.contains(where: { CFEqual($0, child) }) else { continue }
-            queue.append((child, path + [siblings.count]))
-            siblings.append(child)
+    /// Never substitute a whole document when the visible range is missing or unreadable.
+    private func visibleValue(of element: AXUIElement, role: String) -> String? {
+        var range: CFRange?
+        if let visible: AXValue = copyAttribute(element, kAXVisibleCharacterRangeAttribute) {
+            var value = CFRange()
+            guard AXValueGetValue(visible, .cfRange, &value) else { return nil }
+            range = value
+        }
+        return ScreenText.content(role: role, visibleRange: range) { visible in
+            var requested = visible
+            guard let parameter = AXValueCreate(.cfRange, &requested) else { return nil }
+            return copyParameterizedAttribute(element, kAXStringForRangeParameterizedAttribute, parameter)
+        } label: {
+            // AXLink's value can contain a destination URL that isn't displayed.
+            let value: String? = role == "AXLink" ? nil : copyAttribute(element, kAXValueAttribute)
+            return value?.isEmpty == false ? value : copyAttribute(element, kAXTitleAttribute)
         }
     }
 
@@ -409,7 +485,12 @@ final class TextInteraction: TextWriting {
         AXUIElementSetAttributeValue(applicationElement(for: pid), "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
-    func replacementSnapshot(for write: VerifiedWrite) throws -> TextTargetSnapshot {
+    func replacementSnapshot(for write: VerifiedWrite, matching captured: TextTargetSnapshot?) throws -> TextTargetSnapshot {
+        // A voice edit must still have the selection shown in the context preview. Undo is explicit.
+        if let captured {
+            guard write.target.sameField(as: captured) else { throw TextInteractionError.targetChanged }
+            _ = try validate(captured)
+        }
         guard let expected = write.expectedValue,
               currentValue(in: write.target) == expected,
               let originalRange = write.target.selectedRange,
@@ -434,7 +515,7 @@ final class TextInteraction: TextWriting {
             throw TextInteractionError.targetChanged
         }
         let snapshot = try captureTarget()
-        guard !snapshot.isSensitive,
+        guard !snapshot.isSensitive, snapshot.sameField(as: write.target), snapshot.selectionElement == nil,
               snapshot.valueBefore == expected,
               snapshot.selectedRange == range,
               snapshot.selectedText == write.text else { throw TextInteractionError.targetChanged }
@@ -444,31 +525,23 @@ final class TextInteraction: TextWriting {
 
     private func paste(_ text: String, to snapshot: TextTargetSnapshot, trace: TextWriteTrace) async throws -> TextWriteOutcome {
         let element = try trace.measure(.pasteValidate) { try validate(snapshot) }
-        let pasteboard = NSPasteboard.general
+        let pasteboard = self.pasteboard
+        let initialChange = pasteboard.changeCount
         let previous = trace.measure(.clipboardBackup) { Self.snapshot(of: pasteboard) }
         trace.clipboardItems = previous.count
         trace.clipboardBytes = previous.reduce(0) { $0 + $1.values.reduce(0) { $0 + $1.count } }
-        let sessionID = UUID().uuidString
-        try trace.measure(.clipboardPrepare) {
-            pasteboard.clearContents()
-            let item = NSPasteboardItem()
-            item.setString(text, forType: .string)
-            item.setString(sessionID, forType: Self.pasteSessionType)
-            // Tell clipboard history tools this short-lived, app-generated content is not worth keeping.
-            item.setData(Data(), forType: PasteboardPolicy.transientType)
-            item.setData(Data(), forType: PasteboardPolicy.autoGeneratedType)
-            guard pasteboard.writeObjects([item]), pasteboard.string(forType: .string) == text else {
-                throw TextInteractionError.writeFailed
-            }
+        let session = try trace.measure(.clipboardPrepare) {
+            try PasteSession(text: text, on: pasteboard, initialChange: initialChange, previous: previous)
         }
 
         do {
             try await trace.measure(.pasteDelay) { try await Task.sleep(for: .milliseconds(80)) }
             _ = try trace.measure(.pasteRevalidate) { try validate(snapshot) }
-            try trace.measure(.postPaste) { try postPasteCommand() }
+            try Task.checkCancellation()
+            try trace.measure(.postPaste) { try postPasteCommand(session: session) }
             trace.mark(.pastePosted)
         } catch {
-            trace.measure(.clipboardRestore) { restore(previous, ifOwnedBy: sessionID, on: pasteboard) }
+            guard trace.measure(.clipboardRestore, { session.restore() }) else { throw TextInteractionError.pasteboardChanged }
             throw error
         }
 
@@ -482,25 +555,22 @@ final class TextInteraction: TextWriting {
                    try await waitForExpectedValue(expectedValue, in: element, snapshot: snapshot, trace: trace, route: .paste)
                }) {
                 try? await trace.measure(.clipboardRestoreDelay) { try await Task.sleep(for: .milliseconds(180)) }
-                trace.measure(.clipboardRestore) { restore(previous, ifOwnedBy: sessionID, on: pasteboard) }
+                _ = trace.measure(.clipboardRestore) { session.restore() }
                 return .verified
             }
 
-            if expectedValue != nil,
-               let current = trace.measure(.pasteFallbackCheck, { currentValue(in: snapshot) }),
-               current == snapshot.valueBefore {
+            if let element, expectedValue != nil, trace.measure(.pasteFallbackCheck, {
+                Self.insertionWasIgnored(
+                    caret: selectedRange(of: element), value: currentValue(in: snapshot), snapshot: snapshot
+                )
+            }) {
                 Log.text.error("Synthetic paste posted but readable target text did not change")
-                trace.measure(.clipboardRestore) { restore(previous, ifOwnedBy: sessionID, on: pasteboard) }
+                guard trace.measure(.clipboardRestore, { session.restore() }) else { throw TextInteractionError.pasteboardChanged }
                 throw TextInteractionError.writeFailed
             }
 
-            guard element != nil else {
-                // Nothing shows where a blind paste landed, so keep the text on the clipboard.
-                Log.text.notice("Text pasted without an exposed text field; kept on the clipboard")
-                return .deliveredUnverified
-            }
             try? await trace.measure(.clipboardRestoreDelay) { try await Task.sleep(for: .milliseconds(350)) }
-            trace.measure(.clipboardRestore) { restore(previous, ifOwnedBy: sessionID, on: pasteboard) }
+            _ = trace.measure(.clipboardRestore) { session.restore() }
             return .deliveredUnverified
         }.value
     }
@@ -508,7 +578,7 @@ final class TextInteraction: TextWriting {
     /// Posts ⌘ down, V down, V up, ⌘ up back to back with no suspension point in between, so a
     /// cancel can't leave Command held. The ⌘ key events stay for remote desktop and VM clients
     /// that only sync modifiers from flagsChanged.
-    private func postPasteCommand() throws {
+    private func postPasteCommand(session: PasteSession) throws {
         let command = CGKeyCode(kVK_Command)
         let key = KeyboardLayout.currentPasteKeyCode
         guard let source = CGEventSource(stateID: .privateState),
@@ -521,8 +591,10 @@ final class TextInteraction: TextWriting {
         commandDown.flags = .maskCommand
         pasteDown.flags = .maskCommand
         pasteUp.flags = .maskCommand
-        for event in [commandDown, pasteDown, pasteUp, commandUp] {
-            event.post(tap: .cghidEventTap)
+        try session.post {
+            for event in [commandDown, pasteDown, pasteUp, commandUp] {
+                event.post(tap: .cghidEventTap)
+            }
         }
     }
 
@@ -560,16 +632,16 @@ final class TextInteraction: TextWriting {
         guard let element = preferredTextElement(from: focusedElement) else { return nil }
         let currentWindow = window(of: element)
             ?? copyAttribute(applicationElement(for: snapshot.appPID), kAXFocusedWindowAttribute)
-        guard sameWindow(snapshot.windowElement, currentWindow) else { return nil }
-        if let original = snapshot.textElement, !CFEqual(original, element) { return nil }
+        guard Self.sameElement(snapshot.windowElement, currentWindow),
+              Self.sameElement(snapshot.textElement, element),
+              !isSensitive(element: element, bundleID: snapshot.bundleID),
+              !isSensitive(element: focusedElement, bundleID: snapshot.bundleID) else { return nil }
         let range = selectedRange(of: element)
         return normalizedValue(of: element, selectedRange: range)
     }
 
     nonisolated static func expectedValue(afterWriting text: String, to snapshot: TextTargetSnapshot) -> String? {
-        guard let previous = snapshot.valueBefore, let range = snapshot.selectedRange,
-              range.location >= 0, range.length >= 0,
-              range.location + range.length <= (previous as NSString).length else { return nil }
+        guard let previous = snapshot.valueBefore, let range = snapshot.fieldRange else { return nil }
         return (previous as NSString).replacingCharacters(
             in: NSRange(location: range.location, length: range.length),
             with: text
@@ -659,9 +731,11 @@ final class TextInteraction: TextWriting {
         return editable?.boolValue == true
     }
 
-    private func childElements(of element: AXUIElement) -> [AXUIElement] {
+    private func childElements(of element: AXUIElement, includeVisible: Bool = true) -> [AXUIElement] {
         var result: [AXUIElement] = []
-        for attribute in [kAXChildrenAttribute, kAXContentsAttribute, "AXVisibleChildren"] {
+        var attributes = [kAXChildrenAttribute, kAXContentsAttribute]
+        if includeVisible { attributes.append(kAXVisibleChildrenAttribute) }
+        for attribute in attributes {
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
                   let value else { continue }
@@ -683,7 +757,7 @@ final class TextInteraction: TextWriting {
         copyAttribute(element, kAXWindowAttribute)
     }
 
-    private func sameWindow(_ original: AXUIElement?, _ current: AXUIElement?) -> Bool {
+    nonisolated static func sameElement(_ original: AXUIElement?, _ current: AXUIElement?) -> Bool {
         switch (original, current) {
         case (nil, nil): true
         case let (original?, current?): CFEqual(original, current)
@@ -710,7 +784,7 @@ final class TextInteraction: TextWriting {
             return selected
         }
         guard let value, let range, range.location >= 0, range.length > 0,
-              range.location + range.length <= (value as NSString).length else { return "" }
+              range.location <= (value as NSString).length - range.length else { return "" }
         return (value as NSString).substring(
             with: NSRange(location: range.location, length: range.length)
         )
@@ -752,15 +826,6 @@ final class TextInteraction: TextWriting {
         if !items.isEmpty { pasteboard.writeObjects(items) }
     }
 
-    private func restore(
-        _ snapshot: PasteboardSnapshot,
-        ifOwnedBy sessionID: String,
-        on pasteboard: NSPasteboard
-    ) {
-        guard pasteboard.string(forType: Self.pasteSessionType) == sessionID else { return }
-        Self.restore(snapshot, to: pasteboard)
-    }
-
     private func copyAttribute<T>(_ element: AXUIElement, _ attribute: String) -> T? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
@@ -782,8 +847,37 @@ enum ScreenText {
     static let nodeLimit = 300
     static let timeBudget = Duration.milliseconds(150)
     static let characterLimit = 2_000
-    /// Roles whose `AXValue` or `AXTitle` is read.
-    static let textRoles: Set<String> = ["AXStaticText", "AXTextArea", "AXTextField", "AXCell", "AXLink", "AXHeading"]
+    static let textRoles: Set<String> = ["AXStaticText", "AXTextArea", "AXCell", "AXLink", "AXHeading"]
+    /// Exclude single-line inputs and browser chrome, including their descendants.
+    static let excludedRoles: Set<String> = [
+        "AXSecureTextField", "AXTextField", "AXSearchField", "AXComboBox", "AXToolbar"
+    ]
+
+    static func canRead(role: String, frame: CGRect?, in viewports: [CGRect]) -> Bool {
+        guard textRoles.contains(role), let frame, !frame.isEmpty else { return false }
+        return viewports.contains { $0.contains(frame) }
+    }
+
+    static func content(
+        role: String, visibleRange: CFRange?,
+        read: (CFRange) -> String?, label: () -> String?
+    ) -> String? {
+        guard textRoles.contains(role) else { return nil }
+        guard var range = visibleRange else { return role == "AXTextArea" ? nil : label() }
+        guard range.location >= 0, range.length > 0, range.length <= Int.max - range.location else { return nil }
+        range.length = min(range.length, characterLimit)
+        guard let text = read(range), text.utf16.count == range.length else { return nil }
+        return text
+    }
+
+    static func viewports(for role: String, frame: CGRect?, parent: [CGRect]) -> [CGRect] {
+        guard let frame else {
+            // Layout-only groups often have no bounds. A missing clipping boundary is unsafe.
+            return ["AXWindow", "AXScrollArea", "AXWebArea", "AXTable", "AXList"].contains(role) ? [] : parent
+        }
+        guard !frame.isEmpty, !frame.isInfinite else { return [] }
+        return parent.map { $0.intersection(frame) }.filter { !$0.isEmpty }
+    }
 
     struct Node {
         /// Child indices from the window down, so text found breadth-first can be put back in reading order.

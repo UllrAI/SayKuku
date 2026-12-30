@@ -35,6 +35,17 @@ struct TextWriteVerificationTests {
         #expect(TextInteraction.insertionWasIgnored(caret: CFRange(location: 1, length: 2), value: "A😀BC", snapshot: snapshot))
     }
 
+    @Test("previous writes match field and window identity even when content is identical")
+    func previousTargetIdentity() {
+        let element = AXUIElementCreateApplication(getpid())
+        let other = AXUIElementCreateSystemWide()
+        let range = CFRange(location: 0, length: 1)
+        let original = target(value: "x", range: range, window: element, text: element)
+        #expect(original.sameField(as: original))
+        #expect(!original.sameField(as: target(value: "x", range: range, window: other, text: element)))
+        #expect(!original.sameField(as: target(value: "x", range: range, window: element, text: other)))
+    }
+
     @Test("the Agent is told whether a text field is focused, unknown within a window, or absent")
     func agentTextField() {
         let element = AXUIElementCreateApplication(getpid())
@@ -66,7 +77,7 @@ struct TextWriteVerificationTests {
     @Test("clipboard snapshots preserve every pasteboard type")
     @MainActor
     func clipboardSnapshot() {
-        let pasteboard = NSPasteboard(name: .init("SayKukuTests.TextWriteVerification"))
+        let pasteboard = NSPasteboard.withUniqueName()
         let customType = NSPasteboard.PasteboardType("com.saykuku.tests.custom")
         let item = NSPasteboardItem()
         item.setString("original", forType: .string)
@@ -237,6 +248,9 @@ struct TextWriteVerificationTests {
         #expect(ContextCollector.pageAddress("https://user:secret@example.com:8443/reset/a%20b?token=abc#code=1")
             == "https://example.com:8443/reset/a%20b")
         #expect(ContextCollector.pageAddress("https://example.com") == "https://example.com")
+        for address in ["file:///Users/me/private", "data:text/plain,private", "about:blank", "https:///page"] {
+            #expect(ContextCollector.pageAddress(address) == nil)
+        }
     }
 
     @Test("memory context previews the exact saved entries sent to the Agent")
@@ -368,5 +382,122 @@ struct ScreenTextTests {
         }
         #expect(ScreenText.collect(IteratorSequence(nodes), deadline: ContinuousClock.now - .seconds(1)).isEmpty)
         #expect(pulled == 0)
+    }
+}
+
+@Suite("Clipboard and Accessibility boundaries")
+@MainActor
+struct InputBoundaryTests {
+    @Test("validation checks every available field attribute independently")
+    func partialTarget() {
+        let element = AXUIElementCreateApplication(0)
+        #expect(!TextInteraction.sameElement(nil, element))
+        #expect(!TextInteraction.sameElement(element, nil))
+        #expect(TextInteraction.sameElement(element, element))
+
+        let caret = CFRange(location: 1, length: 0)
+        let moved = CFRange(location: 2, length: 0)
+        let valueOnly = TextTargetSnapshot.fake(valueBefore: "abc")
+        #expect(valueOnly.matchesField(value: "abc", range: nil, selection: ""))
+        #expect(!valueOnly.matchesField(value: "def", range: nil, selection: ""))
+        #expect(!valueOnly.matchesField(value: nil, range: nil, selection: ""))
+        #expect(!valueOnly.matchesField(value: "abc", range: CFRange(location: 1, length: 1), selection: ""))
+        let rangeOnly = TextTargetSnapshot.fake(selectedRange: caret)
+        #expect(rangeOnly.matchesField(value: nil, range: caret, selection: ""))
+        #expect(!rangeOnly.matchesField(value: nil, range: moved, selection: ""))
+        #expect(!rangeOnly.matchesField(value: nil, range: nil, selection: ""))
+        let selection = TextTargetSnapshot.fake(selectedText: "abc")
+        #expect(!selection.matchesField(value: nil, range: nil, selection: "xyz"))
+        #expect(!selection.matchesField(value: nil, range: nil, selection: ""))
+    }
+
+    @Test("an inconsistent selection never supplies surrounding text or a replacement range")
+    func inconsistentSelection() {
+        let selected = ContextItem(kind: .selectedText, symbol: "", title: "", value: "secret")
+        for range in [CFRange(location: 0, length: 6), CFRange(location: 0, length: 0),
+                      CFRange(location: Int.max, length: 6)] {
+            let snapshot = TextTargetSnapshot.fake(selectedText: "secret", valueBefore: "public secret", selectedRange: range)
+            #expect(!snapshot.selectionWasShared(in: [selected]))
+            #expect(!snapshot.matchesField(value: "public secret", range: range, selection: "secret"))
+            #expect(DictationCursorContext(snapshot: snapshot) == nil)
+            #expect(TextInteraction.expectedValue(afterWriting: "draft", to: snapshot) == nil)
+        }
+        let range = CFRange(location: 7, length: 6)
+        let snapshot = TextTargetSnapshot.fake(selectedText: "secret", valueBefore: "public secret", selectedRange: range)
+        #expect(snapshot.selectionWasShared(in: [selected]))
+        #expect(DictationCursorContext(snapshot: snapshot)?.before == "public ")
+        #expect(TextInteraction.expectedValue(afterWriting: "draft", to: snapshot) == "public draft")
+    }
+
+    @Test("a clipboard changed before preparation or posting is neither pasted nor restored")
+    func clipboardOwnership() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("original", forType: .string)
+        let initial = board.changeCount
+        let backup = TextInteraction.snapshot(of: board)
+        let session = try PasteSession(text: "dictation", on: board, initialChange: initial, previous: backup)
+        var posted = false
+        try session.post { posted = true }
+        #expect(posted)
+        #expect(session.restore())
+        #expect(board.string(forType: .string) == "original")
+        #expect(throws: TextInteractionError.pasteboardChanged) {
+            try PasteSession(text: "late", on: board, initialChange: initial, previous: backup)
+        }
+        for replacement in ["replay", "in-place", "new"] {
+            let session = try PasteSession(text: "dictation", on: board, initialChange: board.changeCount, previous: backup)
+            if replacement == "replay" {
+                TextInteraction.restore(TextInteraction.snapshot(of: board), to: board)
+            } else {
+                if replacement == "new" { board.clearContents() }
+                try #require(board.setString("user copy", forType: .string))
+            }
+            #expect(throws: TextInteractionError.pasteboardChanged) {
+                try session.post { Issue.record("Posted after losing ownership") }
+            }
+            #expect(!session.restore())
+            #expect(board.string(forType: .string) == (replacement == "replay" ? "dictation" : "user copy"))
+        }
+    }
+
+    @Test("visible text is restricted by screens, window, nested scroll bounds and role")
+    func screenGeometry() {
+        let screens = [CGRect(x: 0, y: 0, width: 500, height: 400)]
+        let window = ScreenText.viewports(for: "AXWindow", frame: CGRect(x: -60, y: 20, width: 420, height: 500), parent: screens)
+        let scroll = ScreenText.viewports(for: "AXScrollArea", frame: CGRect(x: 10, y: 60, width: 400, height: 160), parent: window)
+        #expect(scroll == [CGRect(x: 10, y: 60, width: 350, height: 160)])
+        let visible = CGRect(x: 20, y: 100, width: 150, height: 30)
+        #expect(ScreenText.canRead(role: "AXStaticText", frame: visible, in: scroll))
+        for offset in [-100, 100, 180] {
+            #expect(!ScreenText.canRead(role: "AXStaticText", frame: visible.offsetBy(dx: 0, dy: CGFloat(offset)), in: scroll))
+        }
+        #expect(!ScreenText.canRead(role: "AXStaticText", frame: nil, in: scroll))
+        #expect(ScreenText.viewports(for: "AXScrollArea", frame: nil, parent: window).isEmpty)
+        for role in ["AXSecureTextField", "AXTextField", "AXSearchField", "AXToolbar", "AXComboBox"] {
+            #expect(ScreenText.excludedRoles.contains(role))
+            #expect(!ScreenText.canRead(role: role, frame: visible, in: scroll))
+        }
+    }
+
+    @Test("a scrollable document never falls back to its full value")
+    func visibleRange() {
+        func read(_ range: CFRange?, result: String?) -> String? {
+            ScreenText.content(role: "AXTextArea", visibleRange: range) { requested in
+                #expect(requested.location == 700)
+                #expect(requested.length <= ScreenText.characterLimit)
+                return result
+            } label: {
+                Issue.record("Read the whole document")
+                return "hidden text"
+            }
+        }
+        let range = CFRange(location: 700, length: 3)
+        #expect(read(range, result: "😀A") == "😀A")
+        #expect(read(range, result: "hidden😀A") == nil)
+        #expect(read(range, result: nil) == nil)
+        #expect(read(nil, result: nil) == nil)
+        #expect(read(CFRange(location: -1, length: 4), result: "leak") == nil)
+        #expect(read(CFRange(location: 700, length: 50_000), result: "long document") == nil)
     }
 }
